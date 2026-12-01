@@ -67,6 +67,10 @@ class DiscordREST:
     async def channel(self, channel_id: str) -> dict[str, Any]:
         return (await self._request("GET", f"/channels/{channel_id}")).json()
 
+    async def guild_channels(self, guild_id: str) -> list[dict[str, Any]]:
+        """Every channel of the guild; its threads are not among them."""
+        return (await self._request("GET", f"/guilds/{guild_id}/channels")).json()
+
     async def edit_channel(
         self, channel_id: str, fields: dict[str, Any], *, reason: str | None = None
     ) -> dict[str, Any]:

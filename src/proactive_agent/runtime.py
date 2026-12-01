@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -26,6 +27,7 @@ from proactive_agent.agent import (
     strip_claude_thinking,
 )
 from proactive_agent.brief import Channels, memory_changes, recipe_changes, told
+from proactive_agent.channel_mentions import channel_names, link_parts, names_a_channel
 from proactive_agent.contracts import ControlCommand, NotificationEnvelope
 from proactive_agent.discord import DiscordRESTError
 from proactive_agent.engine import AgentEngine, render_notifications
@@ -70,6 +72,12 @@ MEMORY_REFRESH_SECONDS = 3600
 # while a recipe is open in the history, so an admin's edit is noticed at the
 # next wake.
 RECIPE_REFRESH_SECONDS = MEMORY_REFRESH_SECONDS
+# The guild's channel names, for turning "#name" in a reply into a mention.
+# They are read again this often, sooner after a read that failed, and a read
+# is given up after the timeout. Replies never wait for one.
+CHANNEL_NAMES_REFRESH_SECONDS = 300
+CHANNEL_NAMES_RETRY_SECONDS = 60
+CHANNEL_NAMES_TIMEOUT_SECONDS = 20
 # One round trip at wake start: the guild's purge epoch and the revision of
 # the v1 history snapshot (matched as text, never decoding the history).
 _STORE_STATE_LUA = """
@@ -387,10 +395,17 @@ class GuildRuntime:
     # Id -> whether it is a text channel of this guild, for ids found in
     # recipes; a 404 is remembered, other refusals are asked again.
     recipe_channel_checks: OrderedDict = field(default_factory=OrderedDict)
+    # The guild's (name, id) channel pairs as last read from Discord, for the
+    # mentions in replies; None until a read succeeds. A reply uses what is
+    # here and never waits for a read.
+    channel_names: list | None = None
+    channel_names_due_at: float = 0
+    channel_names_read: asyncio.Task | None = None
 
     async def process(self, batch: WakeBatch) -> ActivationResult:
         if batch.guild_id != self.guild_id:
             raise ValueError("wake batch crossed guild runtime boundary")
+        self._read_channel_names_when_due()
         await self._sync_with_store()
         enabled_rows = await self.api.list_enabled_channels(self.guild_id)
         enabled_channels: dict[str, str] = {}
@@ -957,7 +972,8 @@ class GuildRuntime:
             ):
                 continue
             sent_any = False
-            for part_index, part in enumerate(split_for_discord(response.content)):
+            parts = self._with_channel_mentions(split_for_discord(response.content))
+            for part_index, part in enumerate(parts):
                 action_id = f"response:{response_index}:part:{part_index}"
                 if await self.journal.completed(
                     self.guild_id, batch.wake_id, action_id
@@ -1045,6 +1061,69 @@ class GuildRuntime:
                 continue
             await self.journal.record(self.guild_id, batch.wake_id, action_id, "closed")
         return dispatched
+
+    def _with_channel_mentions(self, parts: list[str]) -> list[str]:
+        """The parts of a reply with "#name" of a channel made a mention.
+
+        Uses the channel names already read and asks Discord nothing. On any
+        failure the parts are posted as written.
+        """
+        try:
+            if not any(names_a_channel(part) for part in parts):
+                return parts
+            self._read_channel_names_when_due()
+            if not self.channel_names:
+                return parts
+            linked = link_parts(parts, self.channel_names)
+            if len(linked) != len(parts):
+                return parts
+            return linked
+        except Exception:  # noqa: BLE001 - the reply is posted either way
+            logger.warning(
+                "channel mentions failed for guild %s; posting as written",
+                self.guild_id,
+                exc_info=True,
+            )
+            return parts
+
+    def _read_channel_names_when_due(self) -> None:
+        """Start reading the guild's channel names in the background if it is
+        time to. Never raises and never waits."""
+        try:
+            now = time.monotonic()
+            if now < self.channel_names_due_at:
+                return
+            if self.channel_names_read is not None and not (
+                self.channel_names_read.done()
+            ):
+                return
+            self.channel_names_due_at = now + CHANNEL_NAMES_RETRY_SECONDS
+            self.channel_names_read = asyncio.get_running_loop().create_task(
+                self._read_channel_names()
+            )
+        except Exception:  # noqa: BLE001 - mentions are a nicety
+            logger.warning(
+                "channel names read could not start for guild %s",
+                self.guild_id,
+                exc_info=True,
+            )
+
+    async def _read_channel_names(self) -> None:
+        try:
+            records = await asyncio.wait_for(
+                self.discord.guild_channels(self.guild_id),
+                CHANNEL_NAMES_TIMEOUT_SECONDS,
+            )
+            self.channel_names = channel_names(records)
+            self.channel_names_due_at = time.monotonic() + CHANNEL_NAMES_REFRESH_SECONDS
+        except Exception as error:  # noqa: BLE001 - the last list stays in use
+            # The type only: a Discord error can carry the request's path.
+            logger.warning(
+                "channel names of guild %s could not be read (%s); keeping the "
+                "last list",
+                self.guild_id,
+                type(error).__name__,
+            )
 
     async def _persist_instructions(
         self,
