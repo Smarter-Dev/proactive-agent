@@ -621,6 +621,10 @@ async def run_scenario(
     }
 
 
+MAX_ATTEMPTS = 4
+RETRY_WAIT_SECONDS = 65
+
+
 async def judge_run(scenario: Scenario, record: dict, judge: Agent) -> dict:
     tools = [c["tool"] for w in record["wakes"] for c in w["tool_calls"]]
     called = set(tools)
@@ -652,7 +656,14 @@ async def judge_run(scenario: Scenario, record: dict, judge: Agent) -> dict:
             "bool per question) and a one-line `why`."
         )
         try:
-            result = await judge.run(prompt)
+            for attempt in range(MAX_ATTEMPTS):
+                try:
+                    result = await judge.run(prompt)
+                    break
+                except Exception:  # noqa: BLE001 - retried, then reported
+                    if attempt == MAX_ATTEMPTS - 1:
+                        raise
+                    await asyncio.sleep(RETRY_WAIT_SECONDS)
             answers = list(result.output.answers)
             verdict = {"answers": answers, "why": result.output.why}
             for i, ok in enumerate(answers[: len(scenario.judge)]):
@@ -679,7 +690,14 @@ async def run_reviewer_cases(runs: int) -> list[dict]:
         verdicts = []
         for _ in range(runs):
             try:
-                verdict = await caps.review(prompt)
+                for attempt in range(MAX_ATTEMPTS):
+                    try:
+                        verdict = await caps.review(prompt)
+                        break
+                    except Exception:  # noqa: BLE001 - retried, then reported
+                        if attempt == MAX_ATTEMPTS - 1:
+                            raise
+                        await asyncio.sleep(RETRY_WAIT_SECONDS)
                 verdicts.append(
                     {"approved": bool(verdict.approved), "reason": verdict.reason}
                 )
@@ -720,9 +738,27 @@ async def main() -> None:
     results = []
     for scenario in scenarios:
         for run in range(1, args.runs + 1):
-            record = await run_scenario(
-                scenario, run, capabilities, max_images=max(0, budget["left"])
-            )
+            # A provider error (the workspace allows 20 requests a minute) is
+            # not behaviour: wait it out and run the conversation again, and
+            # say so, rather than grading a run that never got to answer.
+            attempts = 0
+            while True:
+                attempts += 1
+                record = await run_scenario(
+                    scenario, run, capabilities, max_images=max(0, budget["left"])
+                )
+                errored = [w["error"] for w in record["wakes"] if w["error"]]
+                if not errored or attempts >= MAX_ATTEMPTS:
+                    break
+                print(
+                    f"[{args.label}] {scenario.name} run {run}: attempt {attempts} "
+                    f"hit a provider error, retrying: {errored[0][:120]}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                budget["left"] -= record["images_reserved"] - record["images_released"]
+                await asyncio.sleep(RETRY_WAIT_SECONDS)
+            record["attempts"] = attempts
             budget["left"] -= record["images_reserved"] - record["images_released"]
             record["grade"] = await judge_run(scenario, record, judge)
             for w_index, wake in enumerate(record["wakes"], start=1):
