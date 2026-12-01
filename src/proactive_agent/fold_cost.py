@@ -19,15 +19,15 @@ The fold pays when saving > cost. Warm, that is
     H > (write + output * (N + T) / N) / (write - read) * N
         + (read * S + write * P) / (write - read)
 
-which is a threshold on H alone: about 3.6 N + 0.026 S plus the prompt and
-the thinking, with the sizes below. Only the history's size is looked at: the
+which is a threshold on H alone: about 3.3k tokens warm and 6.0k cold, with
+the sizes below. Only the history's size is looked at: the
 saving of later wakes reading a shorter prefix, and of a size compaction that
 does not come, are left out, so the rule errs towards keeping history.
 
 A skipped fold leaves the history verbatim; the 24-hour age cap (idle.py)
-still folds it, whatever it costs. smarter-dev's bot sweep carries the same
-numbers (``retention_policy.fold_pays``); a test in each repo pins the
-same table of sizes to the same answer.
+still folds it, whatever it costs. smarter-dev's bot sweep carries a copy of this
+module (``smarter_dev/bot/proactive/fold_cost.py``, priced cold); a test in
+each repo pins the same table of sizes to the same answer.
 """
 
 from __future__ import annotations
@@ -38,13 +38,15 @@ OUTPUT_PRICE = 20.0
 CACHE_READ_PRICE = 0.20
 CACHE_WRITE_PRICE = 8.0
 
-# Measured on real runs (see the task): tokens in the tools and instructions
-# ahead of the history, the compaction prompt, the note a fold writes, and the
-# thinking before it.
-PREFIX_TOKENS = 12_000
-PROMPT_TOKENS = 700
-NOTE_TOKENS = 2_500
-THINKING_TOKENS = 1_500
+# Measured on real runs of the wake-shaped fold (task #532, 6 runs on Opus 5.5):
+# tokens in the tools and instructions ahead of the history (7.1k cache-read at
+# the head of every wake), the compaction prompt (the 780-850 tokens the fold
+# newly writes), and what the fold outputs: 480-714 tokens, of which the note
+# is 350-450 and the rest thinking.
+PREFIX_TOKENS = 7_065
+PROMPT_TOKENS = 820
+NOTE_TOKENS = 450
+THINKING_TOKENS = 250
 
 
 def fold_cost(history_tokens: int, *, warm: bool) -> float:

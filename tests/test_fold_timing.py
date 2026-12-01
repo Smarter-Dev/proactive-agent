@@ -464,3 +464,17 @@ async def test_a_tool_call_in_the_fold_is_refused_before_it_runs():
         await wake_shaped_summary(agent, _thinking_history(), warm=True)
 
     assert len(wire.infos) == 1
+
+
+def test_the_worker_and_the_bot_price_a_fold_the_same():
+    """smarter-dev's ``bot/proactive/fold_cost.py`` pins this same table."""
+    assert fold_cost.break_even_tokens(warm=True) == 3279
+    assert fold_cost.break_even_tokens(warm=False) == 6041
+    for tokens, warm, expected in (
+        (3278, True, False),
+        (3279, True, True),
+        (6040, False, False),
+        (6041, False, True),
+        (0, True, False),
+    ):
+        assert fold_cost.fold_pays(tokens, warm=warm) is expected
