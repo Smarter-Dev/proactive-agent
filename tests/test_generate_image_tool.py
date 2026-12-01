@@ -145,6 +145,42 @@ async def test_cancelled_turn_refunds_the_slot_and_stays_cancelled():
     assert api.reserved == 1 and api.released == 1 and api.remaining == 3
 
 
+async def test_a_second_cancel_during_the_refund_cannot_cut_it():
+    """Cancelling twice must still refund: the release is shielded.
+
+    The first cancel lands while the image is generating and starts the
+    refund; the second lands while the refund is in flight. Without the
+    ``asyncio.shield`` around the release the second cancel interrupts it
+    and the slot is never given back.
+    """
+    generating = asyncio.Event()
+    refunding = asyncio.Event()
+
+    async def hang(prompt, kind):
+        generating.set()
+        await asyncio.sleep(60)
+
+    class SlowRefundAPI(FakeAPI):
+        async def release_image(self, guild_id):
+            refunding.set()
+            await asyncio.sleep(0.05)
+            await super().release_image(guild_id)
+
+    api = SlowRefundAPI()
+    ctx, _ = _ctx(api, generate=hang)
+
+    task = asyncio.create_task(generate_image(ctx, "x"))
+    await generating.wait()
+    task.cancel()
+    await refunding.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.2)  # the shielded refund finishes on its own
+
+    assert api.reserved == 1 and api.released == 1 and api.remaining == 3
+
+
 async def test_exhausted_quota_does_not_review_or_draw():
     api = FakeAPI(remaining=0)
     ctx, calls = _ctx(api)
