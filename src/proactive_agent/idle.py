@@ -1,22 +1,40 @@
 """Idle compaction: no verbatim message outlives a quiet guild by long.
 
-Once a guild's history has not been written for ``IDLE_WINDOW`` (2 hours,
-the same window the bot uses, ``AGENT_VERBATIM_IDLE_WINDOW`` there), the
-history becomes its memory note alone:
+Two bounds, both ending with the history as its memory note alone:
+
+- **Idle.** Once a guild's history has not been written for ``IDLE_WINDOW``
+  (the cache's 1-hour TTL less a margin: 55 minutes), it is folded while the
+  last wake's cache still holds it, so the fold reads the history instead of
+  billing it as new input (``agent.wake_shaped_summary``). A fold that would
+  cost more than it saves (``fold_cost.fold_pays_estimated``, which allows for
+  the size estimate running high) is skipped: the history
+  stays verbatim, its idle clock stops until the next write, and the next
+  idle hour sees it with whatever the wakes since added.
+- **Age.** No verbatim message stays in the history past
+  ``MAX_VERBATIM_AGE`` (24 hours), however busy the guild. The sweep folds a
+  history whose oldest verbatim message is ``AGE_MARGIN`` short of that,
+  whatever the fold costs. The age is read from the messages' own
+  timestamps (``history.oldest_verbatim_at``) and indexed in
+  ``keys.HISTORY_AGE_INDEX_KEY``, so a restart, a size compaction's kept
+  tail or a privacy purge's rewrite cannot move it. One history serves a
+  guild's every channel and thread, so one clock covers them all.
+
+For either bound:
 
 - a history flagged fresh (a wake stored its compaction, note + kept tail,
   and nothing since) drops the tail, with no model call;
-- any other history is folded whole by the agent's own model, as a privacy
-  purge folds it, but with the ordinary compaction prompt.
+- any other history is folded whole by the agent's own model;
+- a summary that fails still drops the verbatim text: the note the history
+  already had, or a line saying the rest was dropped.
 
 It runs as a worker service, whether or not any wake comes, every
-``SWEEP_TICK``. The clock is the ``written_at`` the history write stores
-beside the v1 key (``keys.history_meta_key``), indexed in
+``SWEEP_TICK``. The idle clock is the ``written_at`` the history write
+stores beside the v1 key (``keys.history_meta_key``), indexed in
 ``keys.HISTORY_IDLE_INDEX_KEY``; both live in Redis, so a restart resumes it.
-v1 histories written before the index existed start their clock at the
-service's first pass. A privacy purge's rewrite keeps the clock where it was.
-A history that no longer parses is replaced at the idle point by a note that
-it was dropped.
+v1 histories written before the indexes existed start the idle clock at the
+service's first pass and the age clock from their content. A privacy purge's
+rewrite keeps the idle clock where it was. A history that no longer parses is
+replaced at the idle point by a note that it was dropped.
 
 A fold's tokens are billed like a wake's: one usage report under the agent
 model (operation ``agent``), with its own ``idle-`` wake id.
@@ -44,21 +62,48 @@ from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 from proactive_agent.agent import (
     ZERO_USAGE,
     add_usage,
+    estimated_history_tokens,
     is_summary_only,
     leading_note_pair,
     memory_note_pair,
     purge_agent_history,
 )
 from proactive_agent.errors import exception_trace
-from proactive_agent.history import HistoryChecksumError
+from proactive_agent.fold_cost import fold_pays_estimated
+from proactive_agent.history import HistoryChecksumError, oldest_verbatim_at
 from proactive_agent.keys import lease_key, privacy_lock_key
+from proactive_agent.models import ANTHROPIC_CACHE_TTL_SECONDS
 from proactive_agent.optout_gate import scrub_history
 from proactive_agent.purge import PrivacyLock
 from proactive_agent.usage_meter import wake_meter
 
 logger = logging.getLogger(__name__)
 
-IDLE_WINDOW = timedelta(hours=2)
+# The fold has to land inside the cache it reads. The cache of a wake's last
+# request lives ANTHROPIC_CACHE_TTL_SECONDS from that request, and a history
+# write follows it by up to a wake's last tool call and a debounce: five
+# minutes of margin, and a sweep tick, keep the fold well inside.
+CACHE_MARGIN = timedelta(minutes=5)
+IDLE_WINDOW = timedelta(seconds=ANTHROPIC_CACHE_TTL_SECONDS) - CACHE_MARGIN
+# Past this much idle time the cache cannot be trusted to hold the history
+# (the worker was down, or the fence busy for long): the fold is sent cold.
+WARM_FOR = timedelta(seconds=ANTHROPIC_CACHE_TTL_SECONDS) - timedelta(minutes=2)
+# The longest a verbatim message may stay, and how long before that the sweep
+# folds it. The fold is the normal path; smarter-dev's hourly retention sweep
+# is the backstop for a row the worker has not folded (it scrubs the Postgres
+# copy of a history whose oldest verbatim message is POSTGRES_SCRUB_AT old).
+# The two must leave room: the worker folds at 21 h (a fold takes up to
+# SUMMARY_TIMEOUT_SECONDS, a busy fence several ticks, the debounce 5 s), the
+# scrub waits until 21 h 45 min so it does not race a fold in progress, and
+# the scrub itself lands at most two cron periods (one run may be skipped)
+# plus the Job's whole life after that: 21:45 + 2 h + 10 min = 23:55, under
+# 24 h. The CronJob's activeDeadlineSeconds (600) enforces the 10 minutes. A
+# test pins the arithmetic; smarter-dev's retention_policy.py carries the
+# same numbers.
+MAX_VERBATIM_AGE = timedelta(hours=24)
+AGE_MARGIN = timedelta(hours=3)
+AGE_FOLD_AT = MAX_VERBATIM_AGE - AGE_MARGIN
+POSTGRES_SCRUB_AT = timedelta(hours=21, minutes=45)
 SWEEP_TICK = timedelta(minutes=1)
 SUMMARY_TIMEOUT_SECONDS = 120
 FENCE_SECONDS = 600
@@ -108,7 +153,9 @@ class IdleHistoryCompactor:
         repository,
         writer,
         *,
-        summarize: Callable[[list[ModelMessage]], Awaitable[tuple[str, dict]]],
+        summarize: Callable[
+            [str, list[ModelMessage], bool], Awaitable[tuple[str, dict]]
+        ],
         api,
         model_id: str,
         clock: Callable[[], float] = time.time,
@@ -128,6 +175,7 @@ class IdleHistoryCompactor:
 
     async def run(self, stop: asyncio.Event) -> None:
         await self._repository.index_unindexed(now=self._clock())
+        await self._repository.index_ages()
         while not stop.is_set():
             await self.sweep_once()
             try:
@@ -141,9 +189,19 @@ class IdleHistoryCompactor:
             # The next tick tries again.
             logger.info("proactive idle compaction deferred: blocked users not loaded")
             return {}
-        cutoff = self._clock() - IDLE_WINDOW.total_seconds()
+        now = self._clock()
+        due = await self._repository.idle_guild_ids(
+            written_before=now - IDLE_WINDOW.total_seconds()
+        )
+        due += [
+            guild_id
+            for guild_id in await self._repository.aged_guild_ids(
+                oldest_before=now - AGE_FOLD_AT.total_seconds()
+            )
+            if guild_id not in due
+        ]
         outcomes: dict[str, str] = {}
-        for guild_id in await self._repository.idle_guild_ids(written_before=cutoff):
+        for guild_id in due:
             try:
                 outcomes[guild_id] = await self.compact_guild(guild_id)
             except Exception as error:
@@ -185,17 +243,26 @@ class IdleHistoryCompactor:
             # A purge left v1 tombstoned; it is retried and rewrites history.
             return "tombstoned"
         written_at, fresh = await self._repository.idle_state(guild_id)
-        if written_at is None:
-            await self._repository.forget_idle(guild_id)
-            return "not indexed"
-        if self._clock() - written_at < IDLE_WINDOW.total_seconds():
+        now = self._clock()
+        idle = (
+            written_at is not None and now - written_at >= IDLE_WINDOW.total_seconds()
+        )
+        age_cutoff = now - AGE_FOLD_AT.total_seconds()
+        indexed_age = await self._repository.age_state(guild_id)
+        if not idle and not (indexed_age is not None and indexed_age <= age_cutoff):
+            if written_at is None:
+                await self._repository.forget_idle(guild_id)
+                return "not indexed"
             await self._repository.reindex(guild_id, written_at)
             return "written since"
         try:
             snapshot = await self._repository.load_canonical(guild_id)
             if snapshot is None or not snapshot.history:
                 await self._repository.forget_idle(guild_id)
+                await self._repository.set_age(guild_id, None)
                 return "empty"
+            # The age is read from what is stored, not trusted from the index.
+            oldest = oldest_verbatim_at(snapshot.history)
             # The summariser never reads someone who opted out (#100).
             history: list[ModelMessage] = list(
                 ModelMessagesTypeAdapter.validate_json(
@@ -204,22 +271,42 @@ class IdleHistoryCompactor:
             )
         except (HistoryChecksumError, ValidationError):
             return await self._replace_unreadable(guild_id)
+        aged = oldest is not None and oldest <= age_cutoff
+        if not aged:
+            await self._repository.set_age(guild_id, oldest)
+            if not idle:
+                if written_at is not None:
+                    await self._repository.reindex(guild_id, written_at)
+                return "written since"
         if is_summary_only(history):
             await self._repository.forget_idle(guild_id)
+            await self._repository.set_age(guild_id, None)
             return "already summary only"
         note_pair = leading_note_pair(history) if fresh else None
         if note_pair is not None:
             compacted, outcome = note_pair, "tail dropped"
         else:
-            compacted, usage = await self._fold(history)
-            outcome = "folded"
+            warm = (
+                written_at is not None and now - written_at < WARM_FOR.total_seconds()
+            )
+            if not aged and not fold_pays_estimated(
+                estimated_history_tokens(history), warm=warm
+            ):
+                # Folding would cost more than keeping: the history stays
+                # verbatim and the idle clock stops until the next write. The
+                # age bound is untouched; it folds this history in the end.
+                await self._repository.forget_idle(guild_id)
+                return "fold skipped: costs more than it saves"
+            compacted, usage = await self._fold(guild_id, history, warm=warm)
+            outcome = "folded (aged)" if aged else "folded"
             await self._record_usage(guild_id, usage)
         await self._writer.save(
             guild_id=guild_id,
             history=json.loads(ModelMessagesTypeAdapter.dump_json(compacted)),
             previous_revision=snapshot.revision,
         )
-        # Summary only: nothing for the sweep until the next real write.
+        # Summary only: nothing for the sweep until the next real write (the
+        # save has already dropped the age entry: nothing verbatim is left).
         await self._repository.forget_idle(guild_id)
         return outcome
 
@@ -239,12 +326,12 @@ class IdleHistoryCompactor:
         return "unreadable replaced"
 
     async def _fold(
-        self, history: list[ModelMessage]
+        self, guild_id: str, history: list[ModelMessage], *, warm: bool
     ) -> tuple[list[ModelMessage], dict[str, int]]:
         usage = dict(ZERO_USAGE)
 
         async def summarize(messages: list[ModelMessage]) -> str:
-            summary, spent = await self._summarize(messages)
+            summary, spent = await self._summarize(guild_id, messages, warm)
             add_usage(usage, spent)
             return summary
 

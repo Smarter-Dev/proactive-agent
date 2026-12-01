@@ -8,12 +8,14 @@ import json
 import logging
 import re
 import time
+from datetime import datetime
 
 from pydantic import ValidationError
 
 from proactive_agent.contracts import HistorySnapshot
 from proactive_agent.errors import exception_trace
 from proactive_agent.keys import (
+    HISTORY_AGE_INDEX_KEY,
     HISTORY_IDLE_INDEX_KEY,
     KEY_PREFIX,
     history_invalid_key,
@@ -140,6 +142,59 @@ def snapshot_is_valid(snapshot: HistorySnapshot) -> bool:
     return snapshot.checksum == history_checksum(snapshot.history)
 
 
+# What a compaction's note opens with (agent.MEMORY_NOTE_PREFIX; this module
+# cannot import agent without a cycle through the usage meter's consumers).
+_NOTE_PREFIX = "[COMPACTION MEMORY NOTE"
+
+
+def _timestamps(value) -> list[float]:
+    """Every ``timestamp`` a serialized message carries, as epoch seconds."""
+    found: list[float] = []
+    if isinstance(value, dict):
+        stamp = value.get("timestamp")
+        if isinstance(stamp, str):
+            try:
+                found.append(datetime.fromisoformat(stamp).timestamp())
+            except ValueError:
+                pass
+        for key, child in value.items():
+            if key != "timestamp":
+                found += _timestamps(child)
+    elif isinstance(value, list):
+        for child in value:
+            found += _timestamps(child)
+    return found
+
+
+def _is_note_message(message: dict) -> bool:
+    parts = message.get("parts")
+    return (
+        isinstance(parts, list)
+        and bool(parts)
+        and isinstance(parts[0], dict)
+        and parts[0].get("part_kind") == "user-prompt"
+        and isinstance(parts[0].get("content"), str)
+        and parts[0]["content"].startswith(_NOTE_PREFIX)
+    )
+
+
+def oldest_verbatim_at(history: list[dict]) -> float | None:
+    """Epoch seconds the oldest verbatim message entered the history.
+
+    Read from the messages' own timestamps, so it needs no bookkeeping: a
+    restart cannot lose it, a size compaction's kept tail keeps the times it
+    had, and a privacy purge's rewrite carries whatever it kept with its
+    times. The memory note pair at the head is not verbatim (it is the agent's
+    own summary); None when nothing else is left or no message is dated.
+    """
+    start = 2 if history and _is_note_message(history[0]) else 0
+    for message in history[start:]:
+        stamps = _timestamps(message)
+        if stamps:
+            return min(stamps)
+    return None
+
+
 class HistoryChecksumError(ValueError):
     """The Postgres copy's history does not match its checksum."""
 
@@ -206,6 +261,7 @@ class GuildHistoryRepository:
         """
         if not snapshot_is_valid(snapshot):
             raise ValueError("refusing to cache history with an invalid checksum")
+        await self._index_age(snapshot)
         if written_at is not None:
             await self._redis.zadd(
                 HISTORY_IDLE_INDEX_KEY, {snapshot.guild_id: written_at}
@@ -228,7 +284,61 @@ class GuildHistoryRepository:
             )
         )
 
-    # -- idle clock (see idle.py) --
+    # -- idle clock and age clock (see idle.py) --
+
+    async def _index_age(self, snapshot: HistorySnapshot) -> None:
+        """Set the guild's verbatim-age entry from the history about to be
+        stored (index first, like the idle clock: a write that then loses the
+        revision race can only make the sweep look sooner, and the sweep reads
+        the stored history before it acts)."""
+        oldest = oldest_verbatim_at(snapshot.history)
+        if oldest is None:
+            await self._redis.zrem(HISTORY_AGE_INDEX_KEY, snapshot.guild_id)
+        else:
+            await self._redis.zadd(HISTORY_AGE_INDEX_KEY, {snapshot.guild_id: oldest})
+
+    async def aged_guild_ids(self, *, oldest_before: float) -> list[str]:
+        members = await self._redis.zrangebyscore(
+            HISTORY_AGE_INDEX_KEY, "-inf", oldest_before
+        )
+        return [
+            member.decode() if isinstance(member, bytes) else member
+            for member in members
+        ]
+
+    async def age_state(self, guild_id: str) -> float | None:
+        return await self._redis.zscore(HISTORY_AGE_INDEX_KEY, guild_id)
+
+    async def set_age(self, guild_id: str, oldest: float | None) -> None:
+        if oldest is None:
+            await self._redis.zrem(HISTORY_AGE_INDEX_KEY, guild_id)
+        else:
+            await self._redis.zadd(HISTORY_AGE_INDEX_KEY, {guild_id: oldest})
+
+    async def index_ages(self) -> int:
+        """Index the verbatim age of every v1 history the age index does not
+        hold (written before it existed, or lost with Redis's own state)."""
+        added = 0
+        async for key in self._redis.scan_iter(
+            match=f"{KEY_PREFIX}:{{guild:*}}:history"
+        ):
+            key = key.decode() if isinstance(key, bytes) else key
+            match = re.search(r"\{guild:([0-9]+)\}", key)
+            if (
+                not match
+                or await self._redis.zscore(HISTORY_AGE_INDEX_KEY, match.group(1))
+                is not None
+            ):
+                continue
+            raw = await self._redis.get(key)
+            try:
+                snapshot = HistorySnapshot.model_validate_json(raw) if raw else None
+            except ValidationError:
+                continue
+            if snapshot is not None:
+                await self._index_age(snapshot)
+                added += 1
+        return added
 
     async def idle_guild_ids(self, *, written_before: float) -> list[str]:
         members = await self._redis.zrangebyscore(
@@ -317,6 +427,8 @@ class GuildHistoryRepository:
         written_at, _fresh = await self.idle_state(snapshot.guild_id)
         if written_at is None:
             written_at = time.time()
+        # Nor may it reset the age: it is read from what the rewrite kept.
+        await self._index_age(snapshot)
         await self._redis.zadd(HISTORY_IDLE_INDEX_KEY, {snapshot.guild_id: written_at})
         await self._redis.eval(
             _WRITE_PURGED_LUA,

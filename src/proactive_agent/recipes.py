@@ -7,11 +7,13 @@ revision::
     [RECIPE id=<uuid> revision=<n>] <name>
     <instructions>
 
-A compaction note copies a recipe it still needs verbatim, header line
-included, or only mentions its name (the rule is in ``COMPACTION_PROMPT``).
-So the history is the record of what the agent has open: at each wake the
-runtime reads the newest header per recipe, from an open_recipe result or a
-memory note, and compares it with the current list. A recipe edited since
+A compaction note only names a recipe it still needs, never copying it or
+its header line (the rule is in ``COMPACTION_PROMPT``; the agent opens the
+recipe again when it needs the text). So the history is the record of what the
+agent has open: at each wake the runtime reads the newest header per recipe,
+from an open_recipe result or a memory note, and compares it with the current
+list. A note an earlier prompt wrote may still carry a copied recipe, header
+included; it counts as open until the history that holds it is folded. A recipe edited since
 (a higher revision) or no longer listed (switched off or deleted) gets a
 notice that starts the brief, and the notice carries its own marker, so it
 is said once per change.
