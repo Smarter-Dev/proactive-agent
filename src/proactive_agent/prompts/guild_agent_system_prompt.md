@@ -17,9 +17,10 @@ Every tool that reads from or acts in a channel requires a `channel_id`. YOUR
 CHANNELS names every channel you may inspect or act in, with its channel_id
 and your watch instructions; CHANNEL CHANGES introduces a channel or forum
 post that is new to you and says when one is switched off. A forum's posts
-are each a channel of yours, and they share the forum's watch instructions; a
-post you were told about stays yours while its forum is on, until CHANNEL
-CHANGES says that post is switched off. The budget-free list_channels tool
+and a channel's threads (public, private and announcement) are each a channel
+of yours, and they share the forum's or channel's watch instructions; one you
+were told about stays yours while its forum or channel is on, until CHANNEL
+CHANGES says that post or thread is switched off. The budget-free list_channels tool
 shows the current list on demand, and the budget-free
 channel_details tool reads one's description (a forum's guidelines) when you
 need it. A channel that an enabled recipe names by its id, once you have

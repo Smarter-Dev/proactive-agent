@@ -169,6 +169,11 @@ def tombstone_cleared_key(run_id: str) -> str:
 # only while it is set, so a worker without forum support (an older one, or a
 # rollback) never gets them.
 FORUM_POSTS_CAPABILITY_KEY = f"{KEY_PREFIX}:capability:forum-posts"
+# Set by a worker that also runs the threads of an ordinary text or
+# announcement channel as channels of their own (#529); the bot holds those
+# threads off until one is up, since a worker with only the forum key would
+# take them for channels it does not watch and drop them.
+CHANNEL_THREADS_CAPABILITY_KEY = f"{KEY_PREFIX}:capability:channel-threads"
 
 
 def dream_attempts_key(guild_id: str, cutoff: str) -> str:

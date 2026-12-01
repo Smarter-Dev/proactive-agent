@@ -17,16 +17,21 @@ from uuid import uuid4
 
 import httpx
 import pre_forum
+import pytest
 
 from proactive_agent.agent import ToolBudget
 from proactive_agent.api import ApplicationAPI
 from proactive_agent.beacon import CapabilityBeacon
+from proactive_agent.brief import Channels, Told
 from proactive_agent.contracts import EnabledChannel, NotificationEnvelope
 from proactive_agent.discord import DiscordRESTError
 from proactive_agent.environment import WakeActions
-from proactive_agent.keys import FORUM_POSTS_CAPABILITY_KEY
+from proactive_agent.keys import (
+    CHANNEL_THREADS_CAPABILITY_KEY,
+    FORUM_POSTS_CAPABILITY_KEY,
+)
 from proactive_agent.queue import StreamNotification, WakeBatch
-from proactive_agent.runtime import GuildRuntime, forum_post_label
+from proactive_agent.runtime import GuildRuntime, forum_post_label, thread_label
 from proactive_agent.types import ActivationResult, ProposedResponse
 
 GUILD = "333333333333333333"
@@ -36,6 +41,11 @@ POST = "666666666666666666"
 OTHER_POST = "666666666666666667"
 POST_OFF = "666666666666666668"
 TEXT_THREAD = "777777777777777777"
+OTHER_TEXT = "444444444444444445"
+OTHER_THREAD = "777777777777777778"
+PRIVATE_THREAD = "777777777777777779"
+NEWS = "444444444444444446"
+NEWS_THREAD = "777777777777777780"
 TAG_HELP = "888888888888888881"
 TAG_PY = "888888888888888882"
 
@@ -69,6 +79,26 @@ CHANNELS = {
         "name": "side chat",
         "type": 11,
         "parent_id": TEXT,
+    },
+    OTHER_THREAD: {
+        "id": OTHER_THREAD,
+        "name": "another chat",
+        "type": 11,
+        "parent_id": TEXT,
+    },
+    PRIVATE_THREAD: {
+        "id": PRIVATE_THREAD,
+        "name": "secret plans",
+        "type": 12,
+        "parent_id": TEXT,
+    },
+    OTHER_TEXT: {"id": OTHER_TEXT, "name": "random", "type": 0},
+    NEWS: {"id": NEWS, "name": "announcements", "type": 5},
+    NEWS_THREAD: {
+        "id": NEWS_THREAD,
+        "name": "release talk",
+        "type": 10,
+        "parent_id": NEWS,
     },
 }
 
@@ -272,15 +302,15 @@ async def test_a_post_switched_off_on_its_own_is_not_admitted():
     runtime.discord.send_message.assert_not_awaited()
 
 
-async def test_a_text_channel_thread_does_not_inherit():
+async def test_a_thread_of_a_text_channel_that_is_off_is_left_out():
     engine = FakeEngine(respond_in=(TEXT_THREAD,))
     runtime = make_runtime(
-        [EnabledChannel(channel_id=TEXT, watch_addendum="")], engine=engine
+        [EnabledChannel(channel_id=OTHER_TEXT, watch_addendum="")], engine=engine
     )
 
     await runtime.process(wake_batch(TEXT_THREAD))
 
-    assert list(engine.seen["enabled"]) == [TEXT]
+    assert TEXT_THREAD not in engine.seen["enabled"]
     runtime.discord.send_message.assert_not_awaited()
 
 
@@ -328,7 +358,7 @@ async def test_a_post_whose_forum_discord_will_not_name_is_left_out():
 
     runtime.discord.send_message.assert_not_awaited()
     # Not remembered: the next wake asks Discord again.
-    assert POST not in runtime.forum_parents
+    assert POST not in runtime.thread_parents
 
 
 async def test_a_posts_forum_is_looked_up_once():
@@ -338,10 +368,10 @@ async def test_a_posts_forum_is_looked_up_once():
     await runtime.process(wake_batch(POST))
 
     # Each wake reads the post (its title and tags may change) and the
-    # forum as an enabled row, but the forum as the post's parent only once.
-    assert runtime.forum_parents[POST] == FORUM
+    # forum as an enabled row; a post's parent is read off the post itself.
+    assert runtime.thread_parents[POST] == FORUM
     assert runtime.fetched.count(POST) == 2
-    assert runtime.fetched.count(FORUM) == 2 + 1
+    assert runtime.fetched.count(FORUM) == 2
 
 
 async def test_a_failure_notice_goes_to_the_post_never_the_forum():
@@ -434,19 +464,20 @@ async def test_a_post_discord_refused_once_is_asked_about_again():
     runtime.discord.channel = AsyncMock(side_effect=DiscordRESTError(403, "no"))
     forums = {FORUM: CHANNELS[FORUM]}
 
-    assert await runtime._forum_post(POST, forums) is None
-    assert POST not in runtime.forum_parents
+    assert await runtime._thread_of_enabled(POST, forums, forums) is None
+    assert POST not in runtime.thread_parents
 
     runtime.discord.channel = original
-    assert await runtime._forum_post(POST, forums) is not None
+    assert await runtime._thread_of_enabled(POST, forums, forums) is not None
 
 
 async def test_a_post_discord_says_is_gone_is_remembered():
     runtime = make_runtime([forum_row()])
     runtime.discord.channel = AsyncMock(side_effect=DiscordRESTError(404, "gone"))
+    forums = {FORUM: CHANNELS[FORUM]}
 
-    assert await runtime._forum_post(POST, {FORUM: CHANNELS[FORUM]}) is None
-    assert runtime.forum_parents[POST] is None
+    assert await runtime._thread_of_enabled(POST, forums, forums) is None
+    assert runtime.thread_parents[POST] is None
 
 
 async def test_a_failure_notice_for_a_wake_about_the_forum_is_skipped():
@@ -474,7 +505,12 @@ async def test_a_failure_notice_never_goes_to_a_flagged_forum_even_if_listed_fir
         [forum_row(), EnabledChannel(channel_id=TEXT, watch_addendum="")]
     )
 
-    assert await runtime._failure_notice_channel(wake_batch(TEXT_THREAD)) == TEXT
+    # TEXT_THREAD is a thread of the enabled TEXT: the notice goes to the
+    # thread the wake was for, never the forum.
+    assert await runtime._failure_notice_channel(wake_batch(TEXT_THREAD)) == (
+        TEXT_THREAD
+    )
+    assert await runtime._failure_notice_channel(wake_batch(FORUM)) == TEXT
 
 
 async def test_the_beacon_keeps_the_forum_posts_capability_set_while_running():
@@ -488,13 +524,11 @@ async def test_the_beacon_keeps_the_forum_posts_capability_set_while_running():
     await asyncio.wait_for(task, 1)
 
     assert redis.set.await_count >= 2
-    call = redis.set.await_args
-    assert (
-        call.args[0]
-        == FORUM_POSTS_CAPABILITY_KEY
-        == ("proactive:v1:capability:forum-posts")
-    )
-    assert call.kwargs["ex"] == 30
+    keys = {call.args[0] for call in redis.set.await_args_list}
+    assert keys == {FORUM_POSTS_CAPABILITY_KEY, CHANNEL_THREADS_CAPABILITY_KEY}
+    assert FORUM_POSTS_CAPABILITY_KEY == "proactive:v1:capability:forum-posts"
+    assert CHANNEL_THREADS_CAPABILITY_KEY == "proactive:v1:capability:channel-threads"
+    assert redis.set.await_args.kwargs["ex"] == 30
 
 
 def _main_runtime_module():
@@ -521,3 +555,237 @@ async def test_an_old_worker_never_sees_a_forum_and_answers_no_post():
     assert FORUM not in engine.seen["enabled"]
     assert POST not in engine.seen["enabled"]
     runtime.discord.send_message.assert_not_awaited()
+
+
+# --- the threads of a text or announcement channel (#529) -------------------
+
+
+def text_row(channel_id=TEXT, text="watch general"):
+    return EnabledChannel(channel_id=channel_id, watch_addendum=addendum(text))
+
+
+@pytest.mark.parametrize(
+    ("thread", "parent", "name"),
+    [
+        (TEXT_THREAD, TEXT, "side chat (thread in #general)"),
+        (PRIVATE_THREAD, TEXT, "secret plans (thread in #general)"),
+        (NEWS_THREAD, NEWS, "release talk (thread in #announcements)"),
+    ],
+)
+async def test_a_thread_of_an_enabled_channel_is_its_own_channel(thread, parent, name):
+    engine = FakeEngine(respond_in=(thread,))
+    runtime = make_runtime([text_row(parent)], engine=engine)
+
+    await runtime.process(wake_batch(thread))
+
+    # The thread is a channel of its own beside its parent, named for what
+    # it is; the reply is posted in the thread.
+    assert engine.seen["enabled"][thread] == name
+    assert parent in engine.seen["enabled"]
+    sent_to = [call.args[0] for call in runtime.discord.send_message.await_args_list]
+    assert sent_to == [thread]
+
+
+async def test_a_thread_shares_its_channels_instructions():
+    engine = FakeEngine()
+    runtime = make_runtime([text_row()], engine=engine)
+
+    await runtime.process(wake_batch(TEXT_THREAD))
+
+    assert engine.seen["stores"][TEXT_THREAD] is engine.seen["stores"][TEXT]
+
+
+async def test_two_threads_of_one_channel_stay_two_channels():
+    engine = FakeEngine(respond_in=(TEXT_THREAD, OTHER_THREAD))
+    runtime = make_runtime([text_row()], engine=engine)
+
+    await runtime.process(wake_batch(TEXT_THREAD, OTHER_THREAD))
+
+    sent_to = [call.args[0] for call in runtime.discord.send_message.await_args_list]
+    assert sent_to == [TEXT_THREAD, OTHER_THREAD]
+
+
+async def test_a_thread_switched_off_on_its_own_is_not_admitted():
+    engine = FakeEngine(respond_in=(TEXT_THREAD, OTHER_THREAD))
+    runtime = make_runtime(
+        [text_row()],
+        own_rows={TEXT_THREAD: {"enabled": False, "watch_addendum": ""}},
+        engine=engine,
+    )
+
+    await runtime.process(wake_batch(TEXT_THREAD, OTHER_THREAD))
+
+    assert TEXT_THREAD not in engine.seen["enabled"]
+    assert OTHER_THREAD in engine.seen["enabled"]
+    sent_to = [call.args[0] for call in runtime.discord.send_message.await_args_list]
+    assert sent_to == [OTHER_THREAD]
+
+
+async def test_a_thread_of_a_channel_that_is_off_is_not_admitted():
+    # The channel's row is gone (it was turned off): so are its threads.
+    engine = FakeEngine(respond_in=(TEXT_THREAD,))
+    runtime = make_runtime([text_row(OTHER_TEXT)], engine=engine)
+
+    await runtime.process(wake_batch(TEXT_THREAD))
+
+    assert TEXT_THREAD not in engine.seen["enabled"]
+    runtime.discord.send_message.assert_not_awaited()
+
+
+async def test_a_thread_whose_own_row_is_on_is_a_channel_like_any_row():
+    engine = FakeEngine(respond_in=(TEXT_THREAD,))
+    runtime = make_runtime(
+        [text_row(OTHER_TEXT), text_row(TEXT_THREAD, "watch this thread")],
+        engine=engine,
+    )
+
+    await runtime.process(wake_batch(TEXT_THREAD))
+
+    assert TEXT_THREAD in engine.seen["enabled"]
+    assert runtime.discord.send_message.await_args.args[0] == TEXT_THREAD
+
+
+def test_a_thread_label_carries_title_and_channel():
+    assert thread_label(CHANNELS[TEXT_THREAD], CHANNELS[TEXT]) == (
+        "side chat (thread in #general)"
+    )
+
+
+def test_an_opted_out_authors_thread_title_is_hidden():
+    thread = {**CHANNELS[TEXT_THREAD], "owner_id": "123456789012345678"}
+    blocked = SimpleNamespace(is_blocked=lambda user_id, _message_id=None: True)
+
+    label = thread_label(thread, CHANNELS[TEXT], blocked)
+
+    assert "side chat" not in label
+    assert label == "a post by someone who opted out (thread in #general)"
+
+
+async def test_the_runtime_hides_an_opted_out_authors_thread_title():
+    engine = FakeEngine()
+    runtime = make_runtime([text_row()], engine=engine)
+    runtime.blocked_users = SimpleNamespace(
+        is_blocked=lambda user_id, _message_id=None: str(user_id) == "42"
+    )
+    CHANNELS[TEXT_THREAD]["owner_id"] = "42"
+    try:
+        await runtime.process(wake_batch(TEXT_THREAD))
+    finally:
+        del CHANNELS[TEXT_THREAD]["owner_id"]
+
+    assert "side chat" not in engine.seen["enabled"][TEXT_THREAD]
+
+
+async def test_a_thread_with_its_own_enabled_row_also_hides_an_opted_out_title():
+    engine = FakeEngine()
+    runtime = make_runtime([text_row(TEXT_THREAD)], engine=engine)
+    runtime.blocked_users = SimpleNamespace(
+        is_blocked=lambda user_id, _message_id=None: str(user_id) == "42"
+    )
+    CHANNELS[TEXT_THREAD]["owner_id"] = "42"
+    try:
+        await runtime.process(wake_batch(TEXT_THREAD))
+    finally:
+        del CHANNELS[TEXT_THREAD]["owner_id"]
+
+    assert "side chat" not in engine.seen["enabled"][TEXT_THREAD]
+
+
+async def test_a_thread_cannot_be_closed_like_a_forum_post():
+    engine = FakeEngine()
+    runtime = make_runtime([text_row()], engine=engine)
+
+    await runtime.process(wake_batch(TEXT_THREAD))
+
+    closed, why = await engine.last_deps.close_post(TEXT_THREAD, "done")
+    assert closed is False
+    assert "not a post in a forum" in why
+
+
+async def test_a_failure_notice_for_a_thread_goes_to_the_thread():
+    runtime = make_runtime([text_row()])
+
+    assert await runtime._failure_notice_channel(wake_batch(PRIVATE_THREAD)) == (
+        PRIVATE_THREAD
+    )
+
+
+async def test_a_failure_notice_for_a_thread_of_a_channel_that_is_off_goes_elsewhere():
+    runtime = make_runtime([text_row(OTHER_TEXT)])
+
+    assert await runtime._failure_notice_channel(wake_batch(TEXT_THREAD)) == OTHER_TEXT
+
+
+async def test_a_thread_is_not_fetched_for_its_parent():
+    runtime = make_runtime([text_row()])
+
+    await runtime.process(wake_batch(TEXT_THREAD))
+
+    assert runtime.thread_parents[TEXT_THREAD] == TEXT
+    assert runtime.fetched.count(TEXT_THREAD) == 1
+
+
+async def test_a_thread_told_about_and_then_switched_off_is_noticed():
+    runtime = make_runtime(
+        [text_row()],
+        own_rows={TEXT_THREAD: {"enabled": False, "watch_addendum": ""}},
+    )
+    runtime.thread_parents[TEXT_THREAD] = TEXT
+    parents = {TEXT: CHANNELS[TEXT]}
+
+    off = await runtime._posts_switched_off({TEXT_THREAD}, {}, parents)
+
+    assert off == {TEXT_THREAD}
+
+
+async def test_a_thread_of_a_channel_that_went_off_goes_with_the_channels_notice():
+    runtime = make_runtime([text_row(OTHER_TEXT)])
+    runtime.thread_parents[TEXT_THREAD] = TEXT
+    parents = {OTHER_TEXT: CHANNELS[OTHER_TEXT]}
+
+    assert await runtime._posts_switched_off({TEXT_THREAD}, {}, parents) == set()
+
+
+def test_the_brief_says_a_channel_switched_off_takes_its_threads_with_it():
+    told = Told(whole=True, rows={TEXT: ("channel", "#general")})
+    channels = Channels({}, {}, {}, {})
+
+    text = channels.changes(told)
+
+    assert "you no longer watch it or its threads or act there" in text
+    assert f"(channel_id={TEXT})" in text
+
+
+def test_the_brief_lists_a_thread_as_a_post_line_and_reads_it_back():
+    from proactive_agent.brief import CHANNEL_LIST_INTRO, channel_entry
+
+    lines = channel_entry("post", TEXT_THREAD, "side chat (thread in #general)")
+    block = "\n".join([CHANNEL_LIST_INTRO, *lines])
+    assert "threads" in CHANNEL_LIST_INTRO
+    assert lines == [
+        f"- post: side chat (thread in #general) (channel_id={TEXT_THREAD})"
+    ]
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    from proactive_agent.brief import told
+
+    state = told([ModelRequest(parts=[UserPromptPart(content=block)])])
+    assert state.posts == {TEXT_THREAD: "side chat (thread in #general)"}
+
+
+async def test_an_old_worker_answers_no_text_thread():
+    # New application, a worker from before forum support: the bot sends no
+    # thread wake without the capability key, and one that reached it anyway
+    # is answered nowhere.
+    old = _main_runtime_module()
+    engine = FakeEngine(respond_in=(TEXT_THREAD, TEXT))
+    runtime = make_runtime([text_row()], engine=engine)
+    runtime._persist_instructions = old.GuildRuntime._persist_instructions.__get__(
+        runtime
+    )
+
+    await old.GuildRuntime.process(runtime, wake_batch(TEXT_THREAD))
+
+    assert TEXT_THREAD not in engine.seen["enabled"]
+    sent_to = [call.args[0] for call in runtime.discord.send_message.await_args_list]
+    assert TEXT_THREAD not in sent_to
