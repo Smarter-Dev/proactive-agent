@@ -395,9 +395,7 @@ async def test_the_gate_decides_on_the_size_just_either_side_of_break_even(
 
 
 async def test_a_cold_cache_is_folded_without_the_message_breakpoint(world, real_gate):
-    await world.save(
-        big_history(fold_cost.break_even_estimated_tokens(warm=False) * 2)
-    )
+    await world.save(big_history(fold_cost.break_even_estimated_tokens(warm=False) * 2))
     world.clock.offset = WARM_FOR.total_seconds() + 30
 
     assert await world.compactor().sweep_once() == {GUILD: "folded"}
