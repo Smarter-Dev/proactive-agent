@@ -88,7 +88,9 @@ HISTORY_FETCH_LIMIT = 60
 FAILURE_NOTICE_INTERVAL_SECONDS = 6 * 60 * 60
 FAILURE_NOTICE_ERROR_LIMIT = 1500
 # Whole-forum support (#248): GUILD_FORUM and GUILD_MEDIA, and the thread
-# types a forum's posts are. A post never moves, so its forum is remembered.
+# types a forum's posts are, which are also the threads of a text or
+# announcement channel (#529). A thread never moves, so its parent is
+# remembered.
 FORUM_CHANNEL_TYPES = frozenset({15, 16})
 THREAD_CHANNEL_TYPES = frozenset({10, 11, 12})
 PRIVATE_THREAD_TYPE = 12
@@ -98,6 +100,29 @@ FORUM_PARENT_CACHE_MAX_ENTRIES = 10_000
 # Shown instead of the title of a post whose author opted out: their words
 # never reach a model, and a post's title is theirs.
 HIDDEN_POST_TITLE = "a post by someone who opted out"
+
+
+def thread_title(
+    post: dict, blocked_users=None, *, fallback: str = "untitled post"
+) -> str:
+    """A thread's title as a model may see it: hidden when its author opted
+    out."""
+    owner_id = post.get("owner_id")
+    if (
+        owner_id is not None
+        and blocked_users is not None
+        and blocked_users.is_blocked(owner_id, post.get("id"))
+    ):
+        return HIDDEN_POST_TITLE
+    return post.get("name") or post.get("id") or fallback
+
+
+def thread_label(post: dict, parent: dict, blocked_users=None) -> str:
+    """How the agent sees a thread of a text or announcement channel among
+    its channels: its title, hidden when its author opted out, and its
+    channel."""
+    parent_name = parent.get("name") or parent.get("id") or "channel"
+    return f"{thread_title(post, blocked_users)} (thread in #{parent_name})"
 
 
 def forum_post_label(post: dict, forum: dict, blocked_users=None) -> str:
@@ -113,14 +138,7 @@ def forum_post_label(post: dict, forum: dict, blocked_users=None) -> str:
         if tag_names.get(str(tag_id))
     ]
     tag_text = f"; tags: {', '.join(tags)}" if tags else ""
-    title = post.get("name") or post.get("id") or "untitled post"
-    owner_id = post.get("owner_id")
-    if (
-        owner_id is not None
-        and blocked_users is not None
-        and blocked_users.is_blocked(owner_id, post.get("id"))
-    ):
-        title = HIDDEN_POST_TITLE
+    title = thread_title(post, blocked_users)
     forum_name = forum.get("name") or forum.get("id") or "forum"
     return f"{title} (post in forum #{forum_name}{tag_text})"
 
@@ -363,8 +381,9 @@ class GuildRuntime:
     # Whether the memory block carries personality and behavior; set from
     # PROACTIVE_DREAM_ENABLED.
     render_identity: bool = False
-    # Channel id -> its forum's id, or None when it is not a forum post.
-    forum_parents: OrderedDict = field(default_factory=OrderedDict)
+    # Channel id -> its parent's id (a forum, or a text or announcement
+    # channel), or None when it is not a thread.
+    thread_parents: OrderedDict = field(default_factory=OrderedDict)
     # Id -> whether it is a text channel of this guild, for ids found in
     # recipes; a 404 is remembered, other refusals are asked again.
     recipe_channel_checks: OrderedDict = field(default_factory=OrderedDict)
@@ -387,6 +406,11 @@ class GuildRuntime:
             channel = await self.discord.channel(row.channel_id)
             fetched_channels[row.channel_id] = channel
             channel_name = channel.get("name") or row.channel_id
+            if channel.get("type") in THREAD_CHANNEL_TYPES:
+                # A thread's name is its author's.
+                channel_name = thread_title(
+                    channel, self.blocked_users, fallback=row.channel_id
+                )
             if row.is_forum or channel.get("type") in FORUM_CHANNEL_TYPES:
                 forums[row.channel_id] = channel
             else:
@@ -410,16 +434,19 @@ class GuildRuntime:
                 )
             instruction_stores[row.channel_id] = store
 
-        # The enabled rows' text channels, before any post joins them.
+        # The enabled rows' text channels, before any thread joins them.
         row_channels = dict(enabled_channels)
-        # Forum posts admitted this wake: post id -> label.
+        # Threads admitted this wake (a forum's posts, a channel's threads):
+        # thread id -> label.
         posts: dict[str, str] = {}
+        # The channels whose threads the agent acts in: every enabled row.
+        parents = fetched_channels
 
         async def admit_posts(channel_ids) -> None:
             for channel_id in dict.fromkeys(channel_ids):
                 if channel_id in enabled_channels or channel_id in forums:
                     continue
-                admitted = await self._forum_post(channel_id, forums)
+                admitted = await self._thread_of_enabled(channel_id, forums, parents)
                 if admitted is None:
                     continue
                 forum_id, label = admitted
@@ -474,7 +501,9 @@ class GuildRuntime:
             forums,
             dict(posts),
             instruction_stores,
-            await self._posts_switched_off(told_so_far.posts.keys() - posts, forums),
+            await self._posts_switched_off(
+                told_so_far.posts.keys() - posts, forums, parents
+            ),
         )
 
         def scrub(text: str) -> str:
@@ -526,7 +555,7 @@ class GuildRuntime:
         closing: dict[str, str] = {}
 
         async def close_post(channel_id: str, reason: str) -> tuple[bool, str]:
-            if self.forum_parents.get(channel_id) not in forums:
+            if self.thread_parents.get(channel_id) not in forums:
                 return False, (
                     f"Channel {channel_id} is not a post in a forum you are "
                     "enabled in; only those can be closed."
@@ -698,14 +727,16 @@ class GuildRuntime:
         """The channel the wake was for, else any the agent is enabled in.
 
         Never a forum itself, which takes no messages, nor a channel whose
-        type Discord would not tell: one of a forum's posts the wake was
-        for, else another enabled channel, else no notice.
+        type Discord would not tell: one of the threads of an enabled forum
+        or channel the wake was for, else another enabled channel, else no
+        notice.
         """
         rows = await self.api.list_enabled_channels(self.guild_id)
         if not rows:
             return None
         forums: dict[str, dict] = {}
         plain: list[str] = []
+        parents: dict[str, dict] = {}
         for row in rows:
             try:
                 channel = await self.discord.channel(row.channel_id)
@@ -713,8 +744,10 @@ class GuildRuntime:
                 continue
             if row.is_forum or channel.get("type") in FORUM_CHANNEL_TYPES:
                 forums[row.channel_id] = channel
+                parents[row.channel_id] = channel
             else:
                 plain.append(row.channel_id)
+                parents[row.channel_id] = channel
         candidates = [item.envelope.channel_id for item in batch.waking]
         candidates += [envelope.channel_id for envelope in batch.notifications]
         candidates = list(dict.fromkeys(candidates))
@@ -723,7 +756,11 @@ class GuildRuntime:
                 return channel_id
             if channel_id in forums:
                 continue
-            if forums and await self._forum_post(channel_id, forums) is not None:
+            if (
+                parents
+                and await self._thread_of_enabled(channel_id, forums, parents)
+                is not None
+            ):
                 return channel_id
         return plain[0] if plain else None
 
@@ -1014,8 +1051,8 @@ class GuildRuntime:
         instruction_stores: dict[str, InstructionStore],
         persisted_addenda: dict[str, str],
     ) -> None:
-        # Enabled rows only: a forum post shares its forum's store, which is
-        # saved on the forum.
+        # Enabled rows only: a thread shares its parent's store, which is
+        # saved on the parent.
         for channel_id, persisted in persisted_addenda.items():
             stored = instruction_stores[channel_id].to_stored()
             if stored == persisted:
@@ -1027,12 +1064,12 @@ class GuildRuntime:
                 watch_addendum=stored,
             )
 
-    async def _forum_parent(self, channel_id: str) -> tuple[str | None, dict | None]:
-        """The forum this channel is a post of, and the post; (None, None)
-        when it is not a forum post or Discord would not say."""
-        if channel_id in self.forum_parents:
-            self.forum_parents.move_to_end(channel_id)
-            if self.forum_parents[channel_id] is None:
+    async def _thread_parent(self, channel_id: str) -> tuple[str | None, dict | None]:
+        """The channel this one is a thread of, and the thread; (None, None)
+        when it is not a thread or Discord would not say."""
+        if channel_id in self.thread_parents:
+            self.thread_parents.move_to_end(channel_id)
+            if self.thread_parents[channel_id] is None:
                 return None, None
         try:
             post = await self.discord.channel(channel_id)
@@ -1040,20 +1077,17 @@ class GuildRuntime:
             # Gone for good; a refusal (403) can be undone by a permission
             # change, so it is asked again next time.
             if error.status_code == 404:
-                self._remember_forum_parent(channel_id, None)
+                self._remember_thread_parent(channel_id, None)
             return None, None
-        if channel_id not in self.forum_parents:
+        if channel_id not in self.thread_parents:
             parent_id = post.get("parent_id")
-            forum_id = None
-            if post.get("type") in THREAD_CHANNEL_TYPES and parent_id:
-                try:
-                    parent = await self.discord.channel(str(parent_id))
-                except DiscordRESTError:
-                    return None, None
-                if parent.get("type") in FORUM_CHANNEL_TYPES:
-                    forum_id = str(parent_id)
-            self._remember_forum_parent(channel_id, forum_id)
-        return self.forum_parents[channel_id], post
+            self._remember_thread_parent(
+                channel_id,
+                str(parent_id)
+                if post.get("type") in THREAD_CHANNEL_TYPES and parent_id
+                else None,
+            )
+        return self.thread_parents[channel_id], post
 
     async def _channel_details(
         self,
@@ -1133,38 +1167,48 @@ class GuildRuntime:
                 postable.add(channel_id)
         return postable
 
-    def _remember_forum_parent(self, channel_id: str, forum_id: str | None) -> None:
-        self.forum_parents[channel_id] = forum_id
-        while len(self.forum_parents) > FORUM_PARENT_CACHE_MAX_ENTRIES:
-            self.forum_parents.popitem(last=False)
+    def _remember_thread_parent(self, channel_id: str, parent_id: str | None) -> None:
+        self.thread_parents[channel_id] = parent_id
+        while len(self.thread_parents) > FORUM_PARENT_CACHE_MAX_ENTRIES:
+            self.thread_parents.popitem(last=False)
 
-    async def _forum_post(
-        self, channel_id: str, forums: dict[str, dict]
+    async def _thread_of_enabled(
+        self, channel_id: str, forums: dict[str, dict], parents: dict[str, dict]
     ) -> tuple[str, str] | None:
-        """(forum id, label) when the channel is a post of an enabled forum
-        and has no settings row of its own saying off."""
-        forum_id, post = await self._forum_parent(channel_id)
-        if forum_id not in forums:
+        """(parent id, label) when the channel is a post of an enabled forum
+        or a thread of an enabled text or announcement channel (``parents``:
+        the enabled rows by id, forums included) and has no settings row of
+        its own saying off."""
+        parent_id, post = await self._thread_parent(channel_id)
+        if parent_id not in parents:
             return None
         own = await self.api.get_channel_settings(self.guild_id, channel_id)
         if own is not None and not own.get("enabled"):
-            return None  # /proactive off in the post: just this post is off
-        return forum_id, forum_post_label(post, forums[forum_id], self.blocked_users)
+            return None  # /proactive off in the thread: just this one is off
+        if parent_id in forums:
+            label = forum_post_label(post, forums[parent_id], self.blocked_users)
+        else:
+            label = thread_label(post, parents[parent_id], self.blocked_users)
+        return parent_id, label
 
     async def _posts_switched_off(
-        self, post_ids: Iterable[str], forums: dict[str, dict]
+        self,
+        post_ids: Iterable[str],
+        forums: dict[str, dict],
+        parents: dict[str, dict] | None = None,
     ) -> set[str]:
-        """Those of these posts, told to the agent and not admitted this
-        wake, that are switched off on their own while their forum is on. A
-        post whose forum is off goes with the forum's own notice."""
+        """Those of these threads, told to the agent and not admitted this
+        wake, that are switched off on their own while their parent is on. A
+        thread whose parent is off goes with the parent's own notice."""
+        parents = forums if parents is None else parents
         switched_off: set[str] = set()
         for post_id in sorted(post_ids):
-            if post_id in self.forum_parents:
-                self.forum_parents.move_to_end(post_id)
-                forum_id = self.forum_parents[post_id]
+            if post_id in self.thread_parents:
+                self.thread_parents.move_to_end(post_id)
+                parent_id = self.thread_parents[post_id]
             else:
-                forum_id, _post = await self._forum_parent(post_id)
-            if forum_id not in forums:
+                parent_id, _post = await self._thread_parent(post_id)
+            if parent_id not in parents:
                 continue
             own = await self.api.get_channel_settings(self.guild_id, post_id)
             if own is not None and not own.get("enabled"):

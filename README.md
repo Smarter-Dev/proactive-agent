@@ -81,6 +81,15 @@ marked that guild `external` in Redis.
   still running mid-rollout never reads them, so it cannot take a post's wake
   and drop it, nor strand one's state by finishing the shared wake. A post
   with its own enabled row stays on the shared keys, as before.
+- A text or announcement channel switched on has its threads (public, private
+  and announcement) follow it the same way (#529): a thread with no row of its
+  own is admitted as a channel of its own when its parent is an enabled row,
+  shares the parent's watch instructions, and is switched off by its own row
+  saying off. Their wakes use the forum-post keys above. While running the
+  worker also keeps `proactive:v1:capability:channel-threads` set (3-minute
+  expiry), and the bot routes a text channel's thread messages to the worker
+  only while that key is set; with an older worker running it holds those
+  threads off. Deploy this worker before the bot.
 - Waking envelopes go to `proactive:v1:{guild:<id>}:wake`; non-waking context
   waits in the guild's bounded pending list until the next wake.
 - Workers use consumer groups and a guild lease, so replicas process different

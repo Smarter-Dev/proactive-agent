@@ -179,7 +179,7 @@ async def test_a_switched_off_channel_and_forum_are_noticed_once():
 
     _, second, third, fourth = briefs(runtime)
     assert block(second, CHANNEL_CHANGES_INTRO).split("\n")[1:] == [
-        "- switched off: the channel #random; you no longer watch it or act "
+        "- switched off: the channel #random; you no longer watch it or its threads or act "
         f"there (channel_id={RANDOM})",
         "- switched off: the forum #help-forum; you no longer watch it or its "
         f"posts or act there (channel_id={FORUM})",
@@ -434,8 +434,8 @@ def test_the_prompts_say_how_the_head_arrives():
     ) in prompt
     assert "CHANNEL CHANGES introduces a channel or forum post" in prompt
     assert (
-        "a post you were told about stays yours while its forum is on, until "
-        "CHANNEL CHANGES says that post is switched off."
+        "one you were told about stays yours while its forum or channel is on, "
+        "until CHANNEL CHANGES says that post or thread is switched off."
     ) in prompt
     compaction = " ".join(COMPACTION_PROMPT.split())
     assert (

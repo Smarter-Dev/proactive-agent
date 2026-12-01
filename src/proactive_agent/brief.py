@@ -38,7 +38,9 @@ CHANNEL_LIST_INTRO = (
     f"{CHANNEL_LIST_HEADING}: every channel you may read or act in, with your "
     "watch instructions. You get this list whole after a fresh start or a "
     "compaction; in between, CHANNEL CHANGES tells you what changed, and "
-    "list_channels shows the current list any time."
+    "list_channels shows the current list any time. A channel's threads are "
+    "each a channel of yours too, on that channel's watch instructions, and "
+    "show up as post lines once you have met them."
 )
 CHANNEL_CHANGES_INTRO = f"{CHANNEL_CHANGES_HEADING} since you were last told:"
 RECIPE_CHANGES_INTRO = f"{RECIPE_CHANGES_HEADING} since you were last told:"
@@ -168,7 +170,7 @@ class Channels:
         for channel_id, (kind, name) in told.rows.items():
             if channel_id in self.channels or channel_id in self.forums:
                 continue
-            its_posts = " or its posts" if kind == "forum" else ""
+            its_posts = " or its posts" if kind == "forum" else " or its threads"
             lines.append(
                 f"- switched off: the {kind} {name}; you no longer watch it"
                 f"{its_posts} or act there (channel_id={channel_id})"
