@@ -8,26 +8,31 @@ hour. Per million tokens, Claude Opus 5.5 (smarter_dev/web/llm_pricing.py):
 
     input $4, output $20, cache read $0.20, 1-hour cache write $8
 
-    fold cost (warm)  = (S + H) * read + P * write + (N + T) * output
-    fold cost (cold)  = H * input     + P * write + (N + T) * output
+    fold cost (warm)  = (S + H) * read  + P * write + (N + T) * output
+    fold cost (cold)  = (S + H + P) * input         + (N + T) * output
     fold saving       = (H - N) * write
 
 S is the tools and instructions that precede the history, P the compaction
 prompt (the only new block), T the thinking the model spends before the note.
-The fold pays when saving > cost. Warm, that is
+A cold fold is sent with no cache breakpoints at all (``wake_shaped_summary``),
+so nothing is written and nothing is read: the whole request is input, which is
+also the worst case when the cache is only partly gone. The fold pays when
+saving > cost. Warm, that is
 
     H > (write + output * (N + T) / N) / (write - read) * N
         + (read * S + write * P) / (write - read)
 
-which is a threshold on H alone: about 3.3k tokens warm and 6.0k cold, with
+which is a threshold on H alone: about 3.3k tokens warm and 12.3k cold, with
 the sizes below. Only the history's size is looked at: the
 saving of later wakes reading a shorter prefix, and of a size compaction that
 does not come, are left out, so the rule errs towards keeping history.
 
 A skipped fold leaves the history verbatim; the 24-hour age cap (idle.py)
 still folds it, whatever it costs. smarter-dev's bot sweep carries a copy of this
-module (``smarter_dev/bot/proactive/fold_cost.py``, priced cold); a test in
-each repo pins the same table of sizes to the same answer.
+module (``smarter_dev/bot/proactive/fold_cost.py``). The warm half is the same
+in both and a test in each repo pins the same table. The cold half differs on
+purpose: the bot's fold sends no tools and no instructions, so it has no S to
+pay for and keeps the cheaper cold price (about 6.0k tokens).
 """
 
 from __future__ import annotations
@@ -51,14 +56,16 @@ THINKING_TOKENS = 250
 
 def fold_cost(history_tokens: int, *, warm: bool) -> float:
     """Dollars the fold request costs."""
+    output = (NOTE_TOKENS + THINKING_TOKENS) * OUTPUT_PRICE
     if warm:
-        read = (PREFIX_TOKENS + history_tokens) * CACHE_READ_PRICE
-    else:
-        read = history_tokens * INPUT_PRICE
+        return (
+            (PREFIX_TOKENS + history_tokens) * CACHE_READ_PRICE
+            + PROMPT_TOKENS * CACHE_WRITE_PRICE
+            + output
+        ) / 1_000_000
+    # No breakpoints: everything the request carries is billed as input.
     return (
-        read
-        + PROMPT_TOKENS * CACHE_WRITE_PRICE
-        + (NOTE_TOKENS + THINKING_TOKENS) * OUTPUT_PRICE
+        (PREFIX_TOKENS + history_tokens + PROMPT_TOKENS) * INPUT_PRICE + output
     ) / 1_000_000
 
 

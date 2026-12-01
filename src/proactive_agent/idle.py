@@ -88,11 +88,21 @@ IDLE_WINDOW = timedelta(seconds=ANTHROPIC_CACHE_TTL_SECONDS) - CACHE_MARGIN
 # (the worker was down, or the fence busy for long): the fold is sent cold.
 WARM_FOR = timedelta(seconds=ANTHROPIC_CACHE_TTL_SECONDS) - timedelta(minutes=2)
 # The longest a verbatim message may stay, and how long before that the sweep
-# folds it (a fold takes up to SUMMARY_TIMEOUT_SECONDS, a busy fence several
-# ticks, and the policy says "24 hours", not "a little over").
+# folds it. The fold is the normal path; smarter-dev's hourly retention sweep
+# is the backstop for a row the worker has not folded (it scrubs the Postgres
+# copy of a history whose oldest verbatim message is POSTGRES_SCRUB_AT old).
+# The two must leave room: the worker folds at 21 h (a fold takes up to
+# SUMMARY_TIMEOUT_SECONDS, a busy fence several ticks, the debounce 5 s), the
+# scrub waits until 21 h 45 min so it does not race a fold in progress, and
+# the scrub itself lands at most two cron periods (one run may be skipped)
+# plus the Job's whole life after that: 21:45 + 2 h + 10 min = 23:55, under
+# 24 h. The CronJob's activeDeadlineSeconds (600) enforces the 10 minutes. A
+# test pins the arithmetic; smarter-dev's retention_policy.py carries the
+# same numbers.
 MAX_VERBATIM_AGE = timedelta(hours=24)
-AGE_MARGIN = timedelta(minutes=30)
+AGE_MARGIN = timedelta(hours=3)
 AGE_FOLD_AT = MAX_VERBATIM_AGE - AGE_MARGIN
+POSTGRES_SCRUB_AT = timedelta(hours=21, minutes=45)
 SWEEP_TICK = timedelta(minutes=1)
 SUMMARY_TIMEOUT_SECONDS = 120
 FENCE_SECONDS = 600

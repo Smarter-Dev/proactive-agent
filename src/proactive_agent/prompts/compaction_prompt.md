@@ -36,3 +36,5 @@ care about is still going on.
 FACTS. Anything the owner or an admin stated or corrected that is still true
 (and is not already in the FACTS of YOUR MEMORY) belongs in this note, with who
 said it, so the nightly review can keep it.
+
+Do not call any tool for this: reply with the note only.

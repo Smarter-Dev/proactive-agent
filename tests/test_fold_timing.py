@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import fakeredis.aioredis
 import pytest
@@ -33,12 +35,17 @@ from proactive_agent.history import (
     DebouncedHistoryWriter,
     GuildHistoryRepository,
     build_snapshot,
+    history_checksum,
     oldest_verbatim_at,
 )
 from proactive_agent.idle import (
     AGE_FOLD_AT,
+    FENCE_SECONDS,
     IDLE_WINDOW,
     MAX_VERBATIM_AGE,
+    POSTGRES_SCRUB_AT,
+    SUMMARY_TIMEOUT_SECONDS,
+    SWEEP_TICK,
     WARM_FOR,
     IdleHistoryCompactor,
 )
@@ -157,6 +164,40 @@ def test_the_idle_window_is_the_cache_ttl_less_a_margin():
 def test_the_age_bound_folds_before_twenty_four_hours():
     assert MAX_VERBATIM_AGE == timedelta(hours=24)
     assert AGE_FOLD_AT < MAX_VERBATIM_AGE
+    assert AGE_FOLD_AT == timedelta(hours=21)
+
+
+def test_the_worst_case_age_of_a_verbatim_message_is_under_24_hours():
+    """The arithmetic behind "at most 24 hours" (smarter-dev pins the same).
+
+    1. The worker folds at ``AGE_FOLD_AT``. The fold is done, and its
+       history flushed to Postgres, within a tick, the summary's bound, a
+       fence that holds the sweep for a few ticks and the 5 s debounce.
+    2. smarter-dev's hourly retention sweep scrubs a Postgres row whose oldest
+       verbatim message is ``POSTGRES_SCRUB_AT`` old. That has to be later
+       than (1), or the scrub races a fold in progress.
+    3. The scrub lands at most one cron period after the row crosses that age,
+       plus the Job's whole life (the CronJob's ``activeDeadlineSeconds`` is
+       600, 10 minutes). One skipped run adds another period and is budgeted.
+    """
+    debounce = timedelta(seconds=5)
+    fold_done = (
+        AGE_FOLD_AT
+        + SWEEP_TICK
+        + timedelta(seconds=SUMMARY_TIMEOUT_SECONDS)
+        + timedelta(seconds=FENCE_SECONDS)
+        + debounce
+    )
+    assert fold_done < POSTGRES_SCRUB_AT
+    cron_period = timedelta(hours=1)
+    job_deadline = timedelta(minutes=10)  # activeDeadlineSeconds: 600
+    skipped_runs = 1
+    scrub_lands = POSTGRES_SCRUB_AT + (1 + skipped_runs) * cron_period + job_deadline
+    assert scrub_lands == timedelta(hours=23, minutes=55)
+    assert scrub_lands < MAX_VERBATIM_AGE
+    assert MAX_VERBATIM_AGE - scrub_lands >= timedelta(minutes=5)
+    # The literal smarter-dev's retention_policy.py repeats.
+    assert POSTGRES_SCRUB_AT == timedelta(hours=21, minutes=45)
 
 
 # -- the age clock ---------------------------------------------------------------
@@ -235,6 +276,25 @@ async def test_the_age_survives_a_restart(world):
     )
     # A new process, nothing in RAM.
     assert await world.compactor().sweep_once() == {GUILD: "folded (aged)"}
+
+
+async def test_a_worker_that_was_down_folds_an_aged_history_on_startup(world):
+    """Its first sweep runs at once: no wake has to come, and the age index
+    is rebuilt from the stored history if Redis lost it."""
+    await world.save([*turn(ago(AGE_FOLD_AT.total_seconds() + 3600)), *turn(ago(60))])
+    await world.redis.delete(HISTORY_AGE_INDEX_KEY)
+    stop = asyncio.Event()
+    compactor = world.compactor()
+    run = asyncio.create_task(compactor.run(stop))
+    for _ in range(100):
+        if world.asked:
+            break
+        await asyncio.sleep(0.01)
+    stop.set()
+    await asyncio.wait_for(run, 5)
+
+    assert world.asked
+    assert VERBATIM not in json.dumps(await world.stored())
 
 
 async def test_a_purge_rewrite_does_not_reset_the_age(world):
@@ -340,6 +400,37 @@ async def test_a_cold_cache_is_folded_without_the_message_breakpoint(world, real
     assert world.asked == [(GUILD, False)]
 
 
+async def test_a_cold_fold_just_under_the_cold_break_even_is_skipped(world, real_gate):
+    size = fold_cost.break_even_tokens(warm=False)
+    assert size == 12_286
+    await world.save(big_history(size - 600))
+    world.clock.offset = WARM_FOR.total_seconds() + 30
+
+    outcomes = await world.compactor().sweep_once()
+
+    assert outcomes[GUILD].startswith("fold skipped")
+    assert world.asked == []
+
+
+async def test_a_cold_fold_just_over_the_cold_break_even_runs(world, real_gate):
+    size = fold_cost.break_even_tokens(warm=False)
+    await world.save(big_history(size + 600))
+    world.clock.offset = WARM_FOR.total_seconds() + 30
+
+    assert await world.compactor().sweep_once() == {GUILD: "folded"}
+    assert world.asked == [(GUILD, False)]
+
+
+async def test_the_aged_fold_runs_whatever_the_cold_price(world, real_gate):
+    # One message: far under both break-evens, and the cache is long gone.
+    await world.save(turn(ago(60)))
+    world.clock.offset = AGE_FOLD_AT.total_seconds() + 120
+
+    assert await world.compactor().sweep_once() == {GUILD: "folded (aged)"}
+    assert world.asked == [(GUILD, False)]
+    assert VERBATIM not in json.dumps(await world.stored())
+
+
 def test_the_break_even_is_the_formula_in_the_module_doc():
     warm = fold_cost.break_even_tokens(warm=True)
     cold = fold_cost.break_even_tokens(warm=False)
@@ -431,13 +522,17 @@ async def test_the_fold_is_the_wakes_own_request_plus_the_compaction_prompt():
     assert sent[-1].parts[-1].content == COMPACTION_PROMPT
 
 
-async def test_a_cold_fold_turns_the_message_breakpoint_off():
+async def test_a_cold_fold_sends_no_cache_breakpoints_at_all():
     wire = Wire()
     agent = build_kimi_agent(wire.model(), system_prompt="GUILD PROMPT")
 
     await wake_shaped_summary(agent, _thinking_history(), warm=False)
 
-    assert wire.infos[0].model_settings["anthropic_cache_messages"] is False
+    settings = wire.infos[0].model_settings
+    # The cold price in fold_cost has no cache write in it: none may be sent.
+    assert settings["anthropic_cache_messages"] is False
+    assert settings["anthropic_cache_tool_definitions"] is False
+    assert settings["anthropic_cache_instructions"] is False
 
 
 async def test_another_models_thinking_is_dropped_as_in_a_wake():
@@ -469,12 +564,121 @@ async def test_a_tool_call_in_the_fold_is_refused_before_it_runs():
 def test_the_worker_and_the_bot_price_a_fold_the_same():
     """smarter-dev's ``bot/proactive/fold_cost.py`` pins this same table."""
     assert fold_cost.break_even_tokens(warm=True) == 3279
-    assert fold_cost.break_even_tokens(warm=False) == 6041
+    # The bot's own fold sends no tools or instructions, so its cold table
+    # is smaller (smarter-dev pins 6041 for it).
+    assert fold_cost.break_even_tokens(warm=False) == 12286
     for tokens, warm, expected in (
         (3278, True, False),
         (3279, True, True),
-        (6040, False, False),
-        (6041, False, True),
+        (12285, False, False),
+        (12286, False, True),
+        (6041, False, False),
         (0, True, False),
     ):
         assert fold_cost.fold_pays(tokens, warm=warm) is expected
+
+
+def test_the_compaction_prompt_forbids_tools_the_fold_still_offers():
+    # The wake-shaped fold keeps the tools so its prefix matches the wake's;
+    # the prompt must say not to use them (a call is refused and costs a second,
+    # cold request).
+    assert "Do not call any tool" in " ".join(COMPACTION_PROMPT.split())
+
+
+# -- smarter-dev's retention sweep is the backstop for a Postgres-only row -------
+
+FIXTURES = Path(__file__).parent / "fixtures"
+# A history this worker produced (note pair, a wake with thinking, a tool call
+# and its return, a second wake). smarter-dev carries the same file and pins the
+# same hex in its own test: the two repos' checksum code is compared on it.
+WORKER_HISTORY_CHECKSUM = (
+    "e14aa95fd6271ee4f90b457cc36808183f4863d4f16e0e4bdc819797a4ac77c7"
+)
+NOTE_PAIR_CHECKSUM = "09109bc7d760a797586cd87c5a945023f8c468d0e2f4fa9208a1684d2e6af6cb"
+EMPTY_CHECKSUM = "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+
+
+def worker_history() -> list[dict]:
+    return json.loads((FIXTURES / "worker_history_v1.json").read_text())
+
+
+def test_the_shared_fixture_pins_the_checksum_both_repos_compute():
+    history = worker_history()
+    assert history_checksum(history) == WORKER_HISTORY_CHECKSUM
+    # What the scrub keeps: the leading note pair, or nothing.
+    assert history_checksum(history[:2]) == NOTE_PAIR_CHECKSUM
+    assert history_checksum([]) == EMPTY_CHECKSUM
+    assert (
+        oldest_verbatim_at(history)
+        == datetime(2026, 11, 30, 9, 0, tzinfo=UTC).timestamp()
+    )
+    assert oldest_verbatim_at(history[:2]) is None
+
+
+@pytest.mark.parametrize("kept", [2, 0])
+async def test_a_scrubbed_postgres_only_row_loads_with_a_valid_checksum(world, kept):
+    """smarter-dev rewrote the row (leading note pair, or ``[]``), bumped its
+    revision and recomputed the checksum; Redis has nothing."""
+    scrubbed = worker_history()[:kept]
+    world.api.durable[GUILD] = build_snapshot(GUILD, scrubbed, revision=8)
+
+    snapshot = await world.repository.load(GUILD)
+
+    assert snapshot.revision == 8
+    assert snapshot.history == scrubbed
+    assert VERBATIM not in json.dumps(snapshot.history)
+    # And it is cached for the next wake.
+    assert json.loads(await world.redis.get(history_key(GUILD)))["revision"] == 8
+
+
+async def test_a_save_refused_after_a_scrub_keeps_the_live_redis_history(world):
+    """The scrub bumps Postgres from R to R+1. The worker, still holding R in
+    Redis, saves R+1: Postgres refuses it. The refusal must not make the worker
+    reload the scrubbed row over its live history."""
+    first = await world.save([*turn(ago(60))])
+    await world.writer.flush(GUILD)
+    assert world.api.durable[GUILD].revision == first.revision == 1
+    # smarter-dev's retention sweep: the note pair only, revision + 1.
+    world.api.durable[GUILD] = build_snapshot(
+        GUILD, worker_history()[:2], revision=first.revision + 1
+    )
+    attempts = len(world.api.put_attempts)
+
+    live = [*turn(ago(60)), *turn(ago(30), "nia: the vet is open late")]
+    second = await world.save(live, revision=first.revision)
+    await world.writer.flush(GUILD)
+
+    assert second.revision == 2
+    # One refused attempt, no retry loop, nothing dirty left behind.
+    assert len(world.api.put_attempts) == attempts + 1
+    assert world.writer._dirty == {}
+    # Redis keeps the live history; Postgres keeps the scrubbed row.
+    stored = json.loads(await world.redis.get(history_key(GUILD)))
+    assert stored["revision"] == 2
+    assert "the vet is open late" in json.dumps(stored["history"])
+    assert world.api.durable[GUILD].history == worker_history()[:2]
+    assert (await world.repository.load(GUILD)).history == dump(live)
+
+    # The next save (R+2) is the one Postgres takes.
+    third = await world.save(live, revision=second.revision)
+    await world.writer.flush(GUILD)
+    assert third.revision == 3
+    assert world.api.durable[GUILD].revision == 3
+    assert "the vet is open late" in json.dumps(world.api.durable[GUILD].history)
+
+
+async def test_a_fold_after_a_scrub_leaves_redis_folded_and_nothing_loops(world):
+    first = await world.save([*turn(ago(AGE_FOLD_AT.total_seconds() + 60))])
+    await world.writer.flush(GUILD)
+    world.api.durable[GUILD] = build_snapshot(
+        GUILD, worker_history()[:2], revision=first.revision + 1
+    )
+    attempts = len(world.api.put_attempts)
+
+    assert await world.compactor().sweep_once() == {GUILD: "folded (aged)"}
+    await world.writer.flush(GUILD)
+
+    assert len(world.api.put_attempts) == attempts + 1
+    assert world.writer._dirty == {}
+    assert VERBATIM not in json.dumps(await world.stored())
+    assert await world.redis.zscore(HISTORY_AGE_INDEX_KEY, GUILD) is None
