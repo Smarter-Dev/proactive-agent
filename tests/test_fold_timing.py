@@ -66,7 +66,9 @@ HOUR = 3600.0
 @pytest.fixture
 def real_gate(monkeypatch):
     """The conftest forces the cost gate open; these tests want the real one."""
-    monkeypatch.setattr("proactive_agent.idle.fold_pays", fold_cost.fold_pays)
+    monkeypatch.setattr(
+        "proactive_agent.idle.fold_pays_estimated", fold_cost.fold_pays_estimated
+    )
 
 
 def turn(at: datetime, text: str = VERBATIM) -> list:
@@ -385,7 +387,7 @@ async def test_a_large_history_is_folded_at_the_idle_window(world, real_gate):
 async def test_the_gate_decides_on_the_size_just_either_side_of_break_even(
     world, real_gate
 ):
-    size = fold_cost.break_even_tokens(warm=True)
+    size = fold_cost.break_even_estimated_tokens(warm=True)
     # JSON overhead makes the sweep's count a little over the text's.
     await world.save(big_history(size - 500))
     world.clock.offset = IDLE + 1
@@ -393,7 +395,9 @@ async def test_the_gate_decides_on_the_size_just_either_side_of_break_even(
 
 
 async def test_a_cold_cache_is_folded_without_the_message_breakpoint(world, real_gate):
-    await world.save(big_history(fold_cost.break_even_tokens(warm=False) * 2))
+    await world.save(
+        big_history(fold_cost.break_even_estimated_tokens(warm=False) * 2)
+    )
     world.clock.offset = WARM_FOR.total_seconds() + 30
 
     assert await world.compactor().sweep_once() == {GUILD: "folded"}
@@ -401,8 +405,8 @@ async def test_a_cold_cache_is_folded_without_the_message_breakpoint(world, real
 
 
 async def test_a_cold_fold_just_under_the_cold_break_even_is_skipped(world, real_gate):
-    size = fold_cost.break_even_tokens(warm=False)
-    assert size == 12_286
+    size = fold_cost.break_even_estimated_tokens(warm=False)
+    assert size == 17_204
     await world.save(big_history(size - 600))
     world.clock.offset = WARM_FOR.total_seconds() + 30
 
@@ -412,8 +416,25 @@ async def test_a_cold_fold_just_under_the_cold_break_even_is_skipped(world, real
     assert world.asked == []
 
 
+async def test_a_cold_fold_the_estimate_overstates_is_skipped(world, real_gate):
+    # An estimate above the true cold break-even (13,419) but under the
+    # break-even for an estimate (17,204): at the worst measured bias (real is
+    # 0.78 of the estimate) the real history is below break-even, and folding
+    # it would cost more than the cache miss it avoids.
+    true_break_even = fold_cost.break_even_tokens(warm=False)
+    size = true_break_even + 600
+    assert size < fold_cost.break_even_estimated_tokens(warm=False)
+    await world.save(big_history(size))
+    world.clock.offset = WARM_FOR.total_seconds() + 30
+
+    outcomes = await world.compactor().sweep_once()
+
+    assert outcomes[GUILD].startswith("fold skipped")
+    assert world.asked == []
+
+
 async def test_a_cold_fold_just_over_the_cold_break_even_runs(world, real_gate):
-    size = fold_cost.break_even_tokens(warm=False)
+    size = fold_cost.break_even_estimated_tokens(warm=False)
     await world.save(big_history(size + 600))
     world.clock.offset = WARM_FOR.total_seconds() + 30
 
@@ -563,19 +584,52 @@ async def test_a_tool_call_in_the_fold_is_refused_before_it_runs():
 
 def test_the_worker_and_the_bot_price_a_fold_the_same():
     """smarter-dev's ``bot/proactive/fold_cost.py`` pins this same table."""
-    assert fold_cost.break_even_tokens(warm=True) == 3279
+    assert fold_cost.break_even_tokens(warm=True) == 3308
     # The bot's own fold sends no tools or instructions, so its cold table
     # is smaller (smarter-dev pins 6041 for it).
-    assert fold_cost.break_even_tokens(warm=False) == 12286
+    assert fold_cost.break_even_tokens(warm=False) == 13419
     for tokens, warm, expected in (
-        (3278, True, False),
-        (3279, True, True),
-        (12285, False, False),
-        (12286, False, True),
+        (3307, True, False),
+        (3308, True, True),
+        (13418, False, False),
+        (13419, False, True),
         (6041, False, False),
         (0, True, False),
     ):
         assert fold_cost.fold_pays(tokens, warm=warm) is expected
+
+
+def test_the_gate_prices_an_estimate_at_the_lowest_measured_ratio():
+    """The estimate runs high (real / estimate 0.820-0.905 in nine samples, 0.787
+    in the worst the reviewer measured); the gate folds only when the real size
+    would pay at ``ESTIMATE_RATIO_FLOOR`` of the estimate. smarter-dev pins the
+    same table."""
+    assert fold_cost.ESTIMATE_RATIO_FLOOR == 0.78
+    assert fold_cost.break_even_estimated_tokens(warm=True) == 4242
+    assert fold_cost.break_even_estimated_tokens(warm=False) == 17204
+    for tokens, warm, expected in (
+        (4241, True, False),
+        (4242, True, True),
+        (17203, False, False),
+        (17204, False, True),
+        # A history the true rule would fold, with the estimate not yet clear:
+        (3308, True, False),
+        (13419, False, False),
+    ):
+        assert fold_cost.fold_pays_estimated(tokens, warm=warm) is expected
+
+
+@pytest.mark.parametrize("warm", [True, False])
+@pytest.mark.parametrize("real_over_estimate", [0.787, 0.82, 0.905, 1.0, 1.3])
+def test_no_estimate_the_gate_folds_on_is_a_real_history_that_loses(
+    warm, real_over_estimate
+):
+    """Whatever the estimate's bias, down to the worst measured, a history the
+    gate folds is one the true rule folds (a low estimate only folds later)."""
+    start = fold_cost.break_even_estimated_tokens(warm=warm)
+    for estimated in range(start, start + 2000):
+        assert fold_cost.fold_pays_estimated(estimated, warm=warm)
+        assert fold_cost.fold_pays(int(estimated * real_over_estimate), warm=warm)
 
 
 def test_the_compaction_prompt_forbids_tools_the_fold_still_offers():

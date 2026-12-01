@@ -6,7 +6,8 @@ Two bounds, both ending with the history as its memory note alone:
   (the cache's 1-hour TTL less a margin: 55 minutes), it is folded while the
   last wake's cache still holds it, so the fold reads the history instead of
   billing it as new input (``agent.wake_shaped_summary``). A fold that would
-  cost more than it saves (``fold_cost.fold_pays``) is skipped: the history
+  cost more than it saves (``fold_cost.fold_pays_estimated``, which allows for
+  the size estimate running high) is skipped: the history
   stays verbatim, its idle clock stops until the next write, and the next
   idle hour sees it with whatever the wakes since added.
 - **Age.** No verbatim message stays in the history past
@@ -68,7 +69,7 @@ from proactive_agent.agent import (
     purge_agent_history,
 )
 from proactive_agent.errors import exception_trace
-from proactive_agent.fold_cost import fold_pays
+from proactive_agent.fold_cost import fold_pays_estimated
 from proactive_agent.history import HistoryChecksumError, oldest_verbatim_at
 from proactive_agent.keys import lease_key, privacy_lock_key
 from proactive_agent.models import ANTHROPIC_CACHE_TTL_SECONDS
@@ -288,7 +289,9 @@ class IdleHistoryCompactor:
             warm = (
                 written_at is not None and now - written_at < WARM_FOR.total_seconds()
             )
-            if not aged and not fold_pays(estimated_history_tokens(history), warm=warm):
+            if not aged and not fold_pays_estimated(
+                estimated_history_tokens(history), warm=warm
+            ):
                 # Folding would cost more than keeping: the history stays
                 # verbatim and the idle clock stops until the next write. The
                 # age bound is untouched; it folds this history in the end.
