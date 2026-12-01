@@ -17,12 +17,15 @@ alone.
 
 RECIPES. A recipe is a set of instructions this server's admins wrote, which
 you read with open_recipe; its text starts with a `[RECIPE id=… revision=…]`
-line. For each recipe you opened above, or that an earlier note kept: if you
-still need it, copy it into this note verbatim, its `[RECIPE …]` line
-included; otherwise leave it out entirely and just mention its name, so you
-can open it again. Never summarise or paraphrase a recipe, and never copy only
-part of one. A recipe your brief said was edited, switched off or deleted
-since you opened it gets its name only.
+line. Keep recipes out of this note: open_recipe brings back the current text
+whenever you need it, so the note holds only what you did with a recipe. For
+each recipe you opened above, or that an earlier note named, write its name,
+and one line on what you are using it for and where (channel name and id)
+only when that is something the recipe itself does not say. Never copy or
+paraphrase a recipe's own text, and never carry its steps or `[RECIPE …]` line
+into the note: your future self opens it again with open_recipe by name. A
+recipe your brief said was edited, switched off or deleted since you opened it
+gets its name only.
 
 WHAT COMES BACK. Your next brief brings back, whole and as they are then, YOUR
 CHANNELS (every channel id, with your watch instructions), the RECIPES list
@@ -33,3 +36,5 @@ care about is still going on.
 FACTS. Anything the owner or an admin stated or corrected that is still true
 (and is not already in the FACTS of YOUR MEMORY) belongs in this note, with who
 said it, so the nightly review can keep it.
+
+Do not call any tool for this: reply with the note only.

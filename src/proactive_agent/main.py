@@ -14,6 +14,7 @@ from proactive_agent.agent import (
     KimiAgentRunner,
     build_guild_agent_system_prompt,
     self_compaction_summary,
+    wake_shaped_summary,
 )
 from proactive_agent.api import ApplicationAPI
 from proactive_agent.beacon import CapabilityBeacon
@@ -37,6 +38,8 @@ from proactive_agent.purge import PrivacyPurgeConsumer
 from proactive_agent.queue import RedisWakeQueue
 from proactive_agent.runtime import ActionJournal, GuildRuntime, GuildRuntimeRegistry
 from proactive_agent.worker import ProactiveWorker
+
+logger = logging.getLogger(__name__)
 
 
 async def run() -> None:
@@ -157,13 +160,30 @@ async def run() -> None:
     async def idle_summarize(messages):
         return await self_compaction_summary(idle_model, messages)
 
+    async def idle_fold_summarize(guild_id: str, messages, warm: bool):
+        # Asked as the guild's own agent asks a wake, so the request reads the
+        # wake's cache. A fold that cannot be asked that way (the guild's
+        # runtime will not build, the model reaches for a tool) is asked the
+        # old way, from the model alone.
+        try:
+            agent = (await runtimes.get(guild_id)).engine.agent_runner.agent
+            return await wake_shaped_summary(agent, messages, warm=warm)
+        except Exception as error:
+            logger.warning(
+                "proactive idle fold fell back to the toolless summary "
+                "guild=%s type=%s",
+                guild_id,
+                type(error).__name__,
+            )
+            return await idle_summarize(messages)
+
     idle_compactor = IdleHistoryCompactor(
         redis_client,
         queue,
         history_repository,
         history_writer,
         # The agent's own model writes its own memory, as in a wake.
-        summarize=idle_summarize,
+        summarize=idle_fold_summarize,
         api=api,
         model_id=settings.proactive_agent_model,
         blocked_users=blocked_users,

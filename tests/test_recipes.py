@@ -132,16 +132,15 @@ def opened_history(recipe: dict) -> list[ModelMessage]:
 # -- The prompt rule -----------------------------------------------------------
 
 
-def test_the_compaction_prompt_carries_the_all_or_nothing_rule():
+def test_the_compaction_prompt_keeps_recipes_out_of_the_note():
     prompt = " ".join(COMPACTION_PROMPT.split())
+    assert "Keep recipes out of this note" in prompt
     assert (
-        "For each recipe you opened above, or that an earlier note kept: if you "
-        "still need it, copy it into this note verbatim, its `[RECIPE …]` line "
-        "included; otherwise leave it out entirely and just mention its name"
+        "Never copy or paraphrase a recipe's own text, and never carry its steps "
+        "or `[RECIPE …]` line into the note"
     ) in prompt
-    assert (
-        "Never summarise or paraphrase a recipe, and never copy only part of one."
-    ) in prompt
+    # The old rule (copy a recipe into the note whole) is gone.
+    assert "verbatim, its `[RECIPE …]` line" not in prompt
 
 
 def test_the_privacy_compaction_keeps_recipe_names_only():

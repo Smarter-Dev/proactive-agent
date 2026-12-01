@@ -34,6 +34,8 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import Model
+from pydantic_ai.models.anthropic import AnthropicModelSettings
+from pydantic_ai.usage import UsageLimits
 
 from proactive_agent.environment import (
     ChannelEnvironment,
@@ -646,6 +648,55 @@ async def self_compaction_summary(
         # A summary that failed (a thinking-only answer cut off at its output
         # limit, a timeout) was billed for every response it got: they go to
         # the meter of the wake or idle fold it ran in, which reports them.
+        owner = current_meter.get()
+        if owner is not None:
+            owner.merge(meter)
+        raise
+    return result.output, usage_dict(result.usage, result.new_messages())
+
+
+# A cold fold writes no cache: tools, instructions and messages all off.
+COLD_FOLD_SETTINGS = AnthropicModelSettings(
+    anthropic_cache_tool_definitions=False,
+    anthropic_cache_instructions=False,
+    anthropic_cache_messages=False,
+)
+
+
+async def wake_shaped_summary(
+    agent: Agent, messages: list[ModelMessage], *, warm: bool
+) -> tuple[str, dict]:
+    """The memory note, asked for in the wake's own request shape.
+
+    The idle fold runs shortly before the 1-hour cache of the last wake
+    expires. Sent as the agent's own run (its tools, its instructions, its
+    stored history with thinking kept, the message breakpoint on), the
+    request shares the wake's whole prefix and reads it from that cache
+    instead of billing the history as new input; only the compaction prompt
+    is new. ``warm=False`` (the cache is gone or about to be) sends the
+    request with no cache breakpoints at all, so it writes nothing: a write
+    nobody will read would only bill the prefix and the history at the
+    1-hour write rate, and ``fold_cost`` prices the cold fold as plain input.
+
+    The tools are offered, never allowed: a tool call is refused before it
+    runs (``UsageLimitExceeded``), and the caller falls back to the
+    toolless summary.
+    """
+    model = agent.model
+    sent = without_system_prompts(
+        drop_other_models_claude_thinking(messages, getattr(model, "model_name", None))
+    )
+    meter = UsageMeter()
+    try:
+        result = await agent.run(
+            COMPACTION_PROMPT,
+            message_history=sent,
+            usage_limits=UsageLimits(tool_calls_limit=0),
+            model_settings=None if warm else COLD_FOLD_SETTINGS,
+            model=meter.wrap(model),
+        )
+    except BaseException:
+        # Billed for every response it got, as in self_compaction_summary.
         owner = current_meter.get()
         if owner is not None:
             owner.merge(meter)

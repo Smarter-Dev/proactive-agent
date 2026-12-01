@@ -15,6 +15,10 @@ LEGACY_HISTORY_PREFIX = "proactive:guild-history"
 # idle sweep's candidate index. Each guild's own history-meta hash is the
 # authority, written in the same script as the history.
 HISTORY_IDLE_INDEX_KEY = f"{KEY_PREFIX}:history-idle"
+# Guild id -> epoch seconds the oldest verbatim message entered its history,
+# worked out from the stored messages' own timestamps (a history with nothing
+# verbatim, only its memory note, has no member). See history.oldest_verbatim_at.
+HISTORY_AGE_INDEX_KEY = f"{KEY_PREFIX}:history-age"
 
 
 def guild_tag(guild_id: str) -> str:

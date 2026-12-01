@@ -27,6 +27,9 @@ from proactive_agent.credentials import get_credential, require_credential
 # TTL also makes every cache write a 1-hour write, which is how smarter-dev's
 # llm_pricing prices them.
 ANTHROPIC_CACHE_TTL = "1h"
+# The same TTL in seconds: idle.py sets the fold's moment from it, so the fold
+# and the cache cannot drift apart.
+ANTHROPIC_CACHE_TTL_SECONDS = {"5m": 300, "1h": 3600}[ANTHROPIC_CACHE_TTL]
 ANTHROPIC_CACHE_SETTINGS = AnthropicModelSettings(
     anthropic_cache_tool_definitions=ANTHROPIC_CACHE_TTL,
     anthropic_cache_instructions=ANTHROPIC_CACHE_TTL,
