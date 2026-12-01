@@ -511,7 +511,9 @@ async def test_idle_fold_never_shows_the_summariser_a_blocked_author(redis_clien
         await writer.flush(GUILD)
         summaries: list = []
 
-        async def summarize(messages, summaries=summaries) -> tuple[str, dict]:
+        async def summarize(
+            _guild, messages, _warm, summaries=summaries
+        ) -> tuple[str, dict]:
             summaries.append(list(messages))
             return "they talked about pets", {}
 

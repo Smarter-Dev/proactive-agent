@@ -33,3 +33,10 @@ async def world(redis_client):
     )
     yield api
     await asyncio.sleep(0)
+
+
+@pytest.fixture(autouse=True)
+def fold_always_pays(monkeypatch):
+    """The idle sweep's cost gate (fold_cost) skips the tiny histories these
+    tests fold; test_fold_timing.py tests the gate itself with the real one."""
+    monkeypatch.setattr("proactive_agent.idle.fold_pays", lambda *_a, **_k: True)

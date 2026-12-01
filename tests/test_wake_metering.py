@@ -273,7 +273,7 @@ async def test_an_idle_fold_whose_summary_fails_reports_its_billed_summary():
     writer = DebouncedHistoryWriter(repository, api, debounce_seconds=0)
     compaction_model = cut_off_compaction_model()
 
-    async def summarize(messages):
+    async def summarize(_guild_id, messages, _warm):
         return await self_compaction_summary(compaction_model, messages)
 
     compactor = IdleHistoryCompactor(
@@ -286,7 +286,7 @@ async def test_an_idle_fold_whose_summary_fails_reports_its_billed_summary():
         model_id=AGENT,
     )
 
-    folded, usage = await compactor._fold(raw_history_with_target())
+    folded, usage = await compactor._fold("1", raw_history_with_target(), warm=True)
     await writer.close(timeout=1)
 
     # The fold still degrades to its note; the summary it paid for is kept.

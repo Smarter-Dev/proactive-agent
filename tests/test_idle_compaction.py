@@ -1,4 +1,4 @@
-"""Idle compaction (#89): no verbatim message outlives 2 idle hours."""
+"""Idle compaction (#89, #532): no verbatim message outlives a quiet hour."""
 
 from __future__ import annotations
 
@@ -82,9 +82,11 @@ class Setup:
         self.queue = RedisWakeQueue(redis_client, consumer_name="test")
         self.clock = Clock()
         self.summaries: list[list] = []
+        self.asked: list[tuple[str, bool]] = []
 
-    async def summarize(self, messages) -> tuple[str, dict]:
+    async def summarize(self, guild_id, messages, warm) -> tuple[str, dict]:
         self.summaries.append(list(messages))
+        self.asked.append((guild_id, warm))
         return "kai and nia talked about pets and Rust in #general", dict(SPENT)
 
     def compactor(self, **kwargs) -> IdleHistoryCompactor:
@@ -136,7 +138,7 @@ def as_text(history: list[dict]) -> str:
     return json.dumps(history)
 
 
-async def test_idle_history_is_folded_to_summary_only_at_two_hours(setup):
+async def test_idle_history_is_folded_to_summary_only_at_the_idle_window(setup):
     await setup.save(raw_history_with_target())
     setup.clock.offset = IDLE + 1
 
@@ -258,7 +260,7 @@ async def test_model_failure_still_leaves_no_verbatim_text(setup):
     await setup.save(compacted_with_tail())
     setup.clock.offset = IDLE + 1
 
-    async def failing(_messages):
+    async def failing(_guild_id, _messages, _warm):
         raise RuntimeError("provider down")
 
     assert await setup.compactor(summarize=failing).sweep_once() == {GUILD: "folded"}
