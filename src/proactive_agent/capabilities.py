@@ -3,29 +3,25 @@
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from google import genai
-from google.genai import types
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai import Agent, AgentRetries, BinaryContent
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
 from pydantic_ai.settings import ModelSettings
 
-from proactive_agent.credentials import require_credential
 from proactive_agent.handler_lint import lint_script
 from proactive_agent.handler_schedule import (
     ScheduleError,
     validate_time_trigger_settings,
 )
-from proactive_agent.image_generator import apply_palette
+from proactive_agent.image_generator import ImageKind, generate_image
 from proactive_agent.models import reasoning_settings
-from proactive_agent.usage_meter import metered
+from proactive_agent.usage_meter import current_meter, metered
 
 _PROMPTS = Path(__file__).parent / "prompts"
 
@@ -157,6 +153,14 @@ class WebSummarizer:
         return result.output
 
 
+def _bill_to_wake(model_id: str, tokens: dict[str, int]) -> None:
+    """An image's usage, as OpenAI reports it, goes on the wake's ledger under
+    the image model's id (priced there as text in, image tokens out)."""
+    meter = current_meter.get()
+    if meter is not None:
+        meter.add(model_id, tokens)
+
+
 class ImageCapabilities:
     def __init__(self, *, reviewer_model):
         self._reviewer = Agent(
@@ -165,8 +169,6 @@ class ImageCapabilities:
             system_prompt=IMAGE_REVIEW_PROMPT,
             model_settings=_thinking_settings(reviewer_model, "LOW"),
         )
-        key = require_credential("gemini-api-key")
-        self._client = genai.Client(api_key=key)
 
     async def review(self, prompt: str) -> ImageVerdict:
         return (
@@ -176,18 +178,10 @@ class ImageCapabilities:
             )
         ).output
 
-    async def generate(self, prompt: str) -> tuple[bytes, str]:
-        response = await self._client.aio.models.generate_content(
-            model=os.getenv("IMAGE_GENERATOR_MODEL", "gemini-3.1-flash-lite-image"),
-            contents=apply_palette(prompt),
-            config=types.GenerateContentConfig(response_modalities=["IMAGE"]),
-        )
-        for candidate in response.candidates or ():
-            for part in getattr(getattr(candidate, "content", None), "parts", ()) or ():
-                inline = getattr(part, "inline_data", None)
-                if inline is not None and inline.data:
-                    return inline.data, inline.mime_type or "image/png"
-        raise RuntimeError("image model returned no image")
+    async def generate(
+        self, prompt: str, kind: ImageKind = "diagram"
+    ) -> tuple[bytes, str]:
+        return await generate_image(prompt, kind=kind, usage_sink=_bill_to_wake)
 
 
 # Image types Anthropic accepts; anything else (bmp) goes to the audio model.
