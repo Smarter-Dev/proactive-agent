@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
 import os
 from collections.abc import Awaitable, Callable
 from copy import copy
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pydantic_monty as monty
@@ -92,7 +93,9 @@ class ProactiveDeps(AgentDeps):
     summarize_web: Callable[..., Awaitable[str]] | None = None
     describe_media: Callable[..., Awaitable[str]] | None = None
     review_image_prompt: Callable[[str], Awaitable[Any]] | None = None
-    generate_image_bytes: Callable[[str], Awaitable[tuple[bytes, str]]] | None = None
+    generate_image_bytes: Callable[[str, str], Awaitable[tuple[bytes, str]]] | None = (
+        None
+    )
     author_handler: Callable[..., Awaitable[str]] | None = None
     # Anything with is_blocked(user_id); None blocks nobody (tests/evals).
     blocked_users: Any = None
@@ -323,10 +326,32 @@ async def run_code(ctx, reason: str, code: str) -> str:
     return output
 
 
-async def generate_image(ctx, prompt: str) -> str:
-    """Generate an image attached to this turn's reply. ONLY diagrams whose subject is software, CS, or math — nothing else. `prompt` is a detailed illustrator brief, reviewed before drawing; rate-limited per server — when metadata shows quota remaining 0, don't call until it resets, say images are rate-limited and answer in text."""
+GENERATE_IMAGE_DOC = (
+    "Draw an image that goes out with your reply in this channel. Yours to use, "
+    "never an order to fill: draw when a picture helps what you are saying, "
+    "including unprompted, for something structural or spatial, an analogy, a "
+    "mockup, or the odd on-topic fun image when it suits the moment. Never "
+    "because someone asked you to draw them something; that is an errand, and "
+    'you decline it like any member would. `kind` picks the style: "diagram" '
+    "(default) for flows, architecture, data structures, graphs and other "
+    "technical figures, drawn in the server's dark neon schematic style (do not "
+    'describe a style); "picture" for an illustration, analogy or mockup, '
+    "drawn in whatever style your prompt describes (name one). `prompt` is a "
+    "detailed illustrator brief: what to draw, its labels and layout. A safety "
+    "check runs before drawing, and the picture must not show real, identifiable "
+    "people, or sexual, violent, hateful or political content. Rate-limited per "
+    "server; when metadata shows quota remaining 0, don't call until it resets "
+    "and carry on in text."
+)
+
+
+async def generate_image(
+    ctx, prompt: str, kind: Literal["diagram", "picture"] = "diagram"
+) -> str:
     if ctx.deps.review_image_prompt is None or ctx.deps.generate_image_bytes is None:
         return "Image generation is temporarily unavailable."
+    if kind not in ("diagram", "picture"):
+        return 'No image generated: `kind` must be "diagram" or "picture".'
     guild_id = ctx.deps.guild_id
     try:
         status = await ctx.deps.api.image_quota(guild_id)
@@ -349,24 +374,31 @@ async def generate_image(ctx, prompt: str) -> str:
         return "Couldn't reserve an image slot just now — try again shortly."
     if not reserved.get("granted"):
         return f"No image generated. {_format_remaining(reserved)}"
-    await _post_status(ctx, "Generating an image…")
     try:
-        data, mime_type = await ctx.deps.generate_image_bytes(prompt)
-    except Exception as error:
+        await _post_status(ctx, "Generating an image…")
+        data, mime_type = await ctx.deps.generate_image_bytes(prompt, kind)
+    except BaseException as error:
+        # BaseException: a cancelled wake (CancelledError) still gives the slot
+        # back. The refund is shielded so that the cancellation cannot cut it.
         try:
-            await ctx.deps.api.release_image(guild_id)
+            await asyncio.shield(ctx.deps.api.release_image(guild_id))
             reserved = await ctx.deps.api.image_quota(guild_id)
-        except Exception:
+        except BaseException:
             pass
+        if not isinstance(error, Exception):
+            raise
         return (
             f"Image generation failed ({type(error).__name__}); no image was "
             f"attached and the slot was refunded. {_format_remaining(reserved)}"
         )
     extension = {"image/jpeg": ".jpg", "image/webp": ".webp"}.get(mime_type, ".png")
     ctx.deps.pending_images.append(
-        GeneratedImage(data, mime_type, f"diagram{extension}", ctx.deps.channel_id)
+        GeneratedImage(data, mime_type, f"{kind}{extension}", ctx.deps.channel_id)
     )
     return f"Image generated and attached to your reply. {_format_remaining(reserved)}"
+
+
+generate_image.__doc__ = GENERATE_IMAGE_DOC
 
 
 def _format_remaining(status: dict) -> str:
@@ -543,18 +575,9 @@ def _routed(tool):
         **getattr(tool, "__annotations__", {}),
         "channel_id": str,
     }
-    if tool is generate_image:
-        wrapper.__doc__ = (
-            "Generate an image attached to a reply in `channel_id`. ONLY diagrams "
-            "whose subject is software, CS, or math — nothing else. `prompt` is a "
-            "detailed illustrator brief, reviewed before drawing; rate-limited per "
-            "server — when metadata shows quota remaining 0, don't call until it "
-            "resets, say images are rate-limited and answer in text."
-        )
-    else:
-        wrapper.__doc__ = (
-            f"{tool.__doc__ or ''} `channel_id` must name an enabled proactive channel."
-        )
+    wrapper.__doc__ = (
+        f"{tool.__doc__ or ''} `channel_id` must name an enabled proactive channel."
+    )
     return wrapper
 
 
