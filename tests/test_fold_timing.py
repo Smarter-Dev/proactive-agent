@@ -53,6 +53,7 @@ from proactive_agent.keys import (
     HISTORY_AGE_INDEX_KEY,
     HISTORY_IDLE_INDEX_KEY,
     history_key,
+    history_meta_key,
     ownership_key,
 )
 from proactive_agent.models import ANTHROPIC_CACHE_TTL_SECONDS
@@ -122,12 +123,14 @@ class World:
             clock=self.clock,
         )
 
-    async def save(self, history, *, revision=0, fresh=False):
+    async def save(self, history, *, revision=0, fresh=False, wake=True):
+        """A wake's own save, unless ``wake=False`` (the dream's)."""
         return await self.writer.save(
             guild_id=GUILD,
             history=dump(history),
             previous_revision=revision,
             freshly_compacted=fresh,
+            wake_shaped=wake,
         )
 
     async def stored(self) -> list[dict]:
@@ -404,7 +407,7 @@ async def test_a_cold_cache_is_folded_without_the_message_breakpoint(world, real
 
 async def test_a_cold_fold_just_under_the_cold_break_even_is_skipped(world, real_gate):
     size = fold_cost.break_even_estimated_tokens(warm=False)
-    assert size == 17_204
+    assert size == 44_768
     await world.save(big_history(size - 600))
     world.clock.offset = WARM_FOR.total_seconds() + 30
 
@@ -415,8 +418,8 @@ async def test_a_cold_fold_just_under_the_cold_break_even_is_skipped(world, real
 
 
 async def test_a_cold_fold_the_estimate_overstates_is_skipped(world, real_gate):
-    # An estimate above the true cold break-even (13,419) but under the
-    # break-even for an estimate (17,204): at the worst measured bias (real is
+    # An estimate above the true cold break-even (34,919) but under the
+    # break-even for an estimate (44,768): at the worst measured bias (real is
     # 0.78 of the estimate) the real history is below break-even, and folding
     # it would cost more than the cache miss it avoids.
     true_break_even = fold_cost.break_even_tokens(warm=False)
@@ -448,6 +451,197 @@ async def test_the_aged_fold_runs_whatever_the_cold_price(world, real_gate):
     assert await world.compactor().sweep_once() == {GUILD: "folded (aged)"}
     assert world.asked == [(GUILD, False)]
     assert VERBATIM not in json.dumps(await world.stored())
+
+
+# -- priced warm only from a wake's own save (#532) -------------------------------
+
+
+async def wake_then_dream(world, monkeypatch, tokens: int, *, wake_hours_ago=2.0):
+    """A wake's save ``wake_hours_ago`` back, then the dream's save now."""
+    real = time.time()
+    with monkeypatch.context() as patched:
+        patched.setattr(time, "time", lambda: real - wake_hours_ago * HOUR)
+        first = await world.save(big_history(tokens))
+    await world.save(big_history(tokens), revision=first.revision, wake=False)
+
+
+async def test_a_fold_after_a_dream_save_is_priced_cold(world, real_gate, monkeypatch):
+    """Both production misses were folds 56 minutes after the dream: its save
+    restarted the idle clock, the fold was priced warm, and the cache the wake
+    wrote was long gone. The size sits between the warm and the cold
+    break-even, so a warm price folds it (and loses) and a cold price skips."""
+    size = fold_cost.break_even_estimated_tokens(warm=True) * 2
+    assert size < fold_cost.break_even_estimated_tokens(warm=False)
+    await wake_then_dream(world, monkeypatch, size)
+    world.clock.offset = IDLE + 1
+
+    outcomes = await world.compactor().sweep_once()
+
+    assert outcomes[GUILD].startswith("fold skipped")
+    assert world.asked == []
+
+
+async def test_a_fold_after_a_dream_is_priced_cold_even_inside_the_warm_window(
+    world, real_gate, monkeypatch
+):
+    """The wake wrote the cache 10 minutes before the dream: still not warm
+    at the fold, 55 minutes after the dream, which is past the cache's TTL."""
+    size = fold_cost.break_even_estimated_tokens(warm=True) * 2
+    await wake_then_dream(world, monkeypatch, size, wake_hours_ago=10 / 60)
+    world.clock.offset = IDLE + 1
+
+    assert (await world.compactor().sweep_once())[GUILD].startswith("fold skipped")
+
+
+async def test_a_dream_save_does_not_move_the_warm_stamp_but_a_wake_does(world):
+    assert await world.repository.warm_state(GUILD) is None
+    first = await world.save(turn(ago(60)))
+    stamp = await world.repository.warm_state(GUILD)
+    assert stamp is not None
+
+    await asyncio.sleep(0.01)
+    second = await world.save(turn(ago(60)), revision=first.revision, wake=False)
+    assert await world.repository.warm_state(GUILD) == stamp
+    # The idle clock is the dream's save: the stamps are not the same thing.
+    written_at, _fresh = await world.repository.idle_state(GUILD)
+    assert written_at > stamp
+
+    await world.save(turn(ago(60)), revision=second.revision)
+    assert await world.repository.warm_state(GUILD) > stamp
+
+
+async def test_a_history_with_no_wake_stamp_is_priced_cold(world, real_gate):
+    """A guild whose meta hash predates the field: cold, the safe side."""
+    size = fold_cost.break_even_estimated_tokens(warm=True) * 2
+    await world.save(big_history(size))
+    await world.redis.hdel(history_meta_key(GUILD), "warm_at")
+    world.clock.offset = IDLE + 1
+
+    assert (await world.compactor().sweep_once())[GUILD].startswith("fold skipped")
+
+
+def test_the_dream_saves_without_the_wake_stamp():
+    """The dream's own call into the writer leaves ``wake_shaped`` off."""
+    import inspect
+
+    from proactive_agent import dream
+
+    assert "wake_shaped" not in inspect.getsource(dream.DreamService._keep_exchange)
+    default = inspect.signature(DebouncedHistoryWriter.save).parameters["wake_shaped"]
+    assert default.default is False
+
+
+async def test_a_wakes_own_save_is_the_wake_shaped_one():
+    """The runtime's end-of-wake and compaction saves are what price a fold
+    warm; the dream's and the idle fold's saves are not."""
+    from types import SimpleNamespace
+
+    from proactive_agent.runtime import GuildRuntime
+
+    seen: dict = {}
+
+    class Writer:
+        async def save(self, **kwargs):
+            seen.update(kwargs)
+            return SimpleNamespace(revision=1)
+
+    runtime = SimpleNamespace(
+        history_writer=Writer(), guild_id=GUILD, history_revision=0
+    )
+    await GuildRuntime._save_history(runtime, [])
+
+    assert seen["wake_shaped"] is True
+
+
+# -- the outcome line (#532) --------------------------------------------------------
+
+
+async def test_a_folded_outcome_logs_the_gate_and_what_the_fold_used(
+    world, real_gate, caplog
+):
+    size = fold_cost.break_even_estimated_tokens(warm=True) * 2
+    await world.save(big_history(size))
+    world.clock.offset = IDLE + 1
+
+    with caplog.at_level("INFO", logger="proactive_agent.idle"):
+        await world.compactor().sweep_once()
+
+    line = next(r.getMessage() for r in caplog.records if "outcome=" in r.getMessage())
+    assert "outcome=folded " in line
+    assert "warm=True decision=fold" in line
+    assert "break_even=18377" in line
+    assert "input=5 output=1 cache_read=0 cache_write=0" in line
+    estimate = int(line.split("estimate=")[1].split()[0])
+    assert f"priced={int(estimate * fold_cost.ESTIMATE_RATIO_FLOOR)}" in line
+
+
+async def test_a_skipped_outcome_logs_the_gate_and_no_usage(world, real_gate, caplog):
+    await world.save(turn(ago(60)))
+    world.clock.offset = IDLE + 1
+
+    with caplog.at_level("INFO", logger="proactive_agent.idle"):
+        await world.compactor().sweep_once()
+
+    line = next(r.getMessage() for r in caplog.records if "outcome=" in r.getMessage())
+    assert "outcome=fold skipped: costs more than it saves estimate=" in line
+    assert "warm=True decision=skip" in line
+    assert "cache_read" not in line
+
+
+async def test_a_dream_priced_fold_logs_warm_false(
+    world, real_gate, caplog, monkeypatch
+):
+    size = fold_cost.break_even_estimated_tokens(warm=False) * 2
+    await wake_then_dream(world, monkeypatch, size)
+    world.clock.offset = IDLE + 1
+
+    with caplog.at_level("INFO", logger="proactive_agent.idle"):
+        await world.compactor().sweep_once()
+
+    line = next(r.getMessage() for r in caplog.records if "outcome=" in r.getMessage())
+    assert "warm=False decision=fold" in line
+    assert "break_even=44768" in line
+
+
+async def test_the_forced_fold_logs_forced(world, real_gate, caplog):
+    await world.save(turn(ago(60)))
+    world.clock.offset = AGE_FOLD_AT.total_seconds() + 120
+
+    with caplog.at_level("INFO", logger="proactive_agent.idle"):
+        await world.compactor().sweep_once()
+
+    line = next(r.getMessage() for r in caplog.records if "outcome=" in r.getMessage())
+    assert "outcome=folded (aged) " in line and "decision=forced" in line
+
+
+# The 8 folds production ran (Dec 2-3 2026, the live guild): real history size
+# H (request input less the 8,198 prefix and 820 prompt), the output tokens, and
+# whether the gate priced it warm now that only a wake's own save counts. Rows 1
+# and 7 followed the nightly dream's save, so they are cold; the others followed
+# a wake. Every one has to be skipped.
+PRODUCTION_FOLDS = [
+    ("12-02 00:57", 18_644, 4_274, False, 0.3068),
+    ("12-02 04:22", 8_865, 4_118, True, 0.0928),
+    ("12-02 16:58", 6_971, 3_570, True, 0.0814),
+    ("12-02 19:30", 7_480, 3_584, True, 0.0815),
+    ("12-02 21:24", 6_387, 3_783, True, 0.0867),
+    ("12-02 23:58", 6_078, 3_640, True, 0.0840),
+    ("12-03 00:56", 6_157, 3_562, False, 0.1354),
+    ("12-03 12:28", 9_841, 3_682, True, 0.0839),
+]
+
+
+@pytest.mark.parametrize("row", PRODUCTION_FOLDS, ids=lambda row: row[0])
+def test_every_production_fold_is_skipped_by_the_new_rule(row):
+    _when, history, output, warm, spent = row
+    assert output <= fold_cost.NOTE_TOKENS + fold_cost.THINKING_TOKENS
+    # What the gate sees: the estimate runs up to 1 / 0.78 high.
+    worst_estimate = int(history / fold_cost.ESTIMATE_RATIO_FLOOR) + 1
+    assert not fold_cost.fold_pays(history, warm=warm)
+    assert not fold_cost.fold_pays_estimated(worst_estimate, warm=warm)
+    # The rule's own books: the fold cost more than the cache write it saved.
+    assert spent > fold_cost.fold_saving(history)
+    assert fold_cost.fold_cost(history, warm=warm) > fold_cost.fold_saving(history)
 
 
 def test_the_break_even_is_the_formula_in_the_module_doc():
@@ -582,19 +776,28 @@ async def test_a_tool_call_in_the_fold_is_refused_before_it_runs():
 
 def test_the_worker_and_the_bot_price_a_fold_the_same():
     """smarter-dev's ``bot/proactive/fold_cost.py`` pins this same table."""
-    assert fold_cost.break_even_tokens(warm=True) == 3308
+    assert fold_cost.break_even_tokens(warm=True) == 14334
     # The bot's own fold sends no tools or instructions, so its cold table
-    # is smaller (smarter-dev pins 6041 for it).
-    assert fold_cost.break_even_tokens(warm=False) == 13419
+    # is smaller (smarter-dev pins 27541 for it).
+    assert fold_cost.break_even_tokens(warm=False) == 34919
     for tokens, warm, expected in (
-        (3307, True, False),
-        (3308, True, True),
-        (13418, False, False),
-        (13419, False, True),
-        (6041, False, False),
+        (14333, True, False),
+        (14334, True, True),
+        (34918, False, False),
+        (34919, False, True),
+        (27541, False, False),
+        (3308, True, False),
         (0, True, False),
     ):
         assert fold_cost.fold_pays(tokens, warm=warm) is expected
+
+
+def test_the_output_term_is_the_highest_production_fold_not_the_mean():
+    """The first 8 production folds output 3,562-4,274 tokens and the live
+    note is about 2,200; the rule is priced on the expensive fold."""
+    assert fold_cost.NOTE_TOKENS == 2_200
+    assert fold_cost.NOTE_TOKENS + fold_cost.THINKING_TOKENS == 4_300
+    assert fold_cost.NOTE_TOKENS + fold_cost.THINKING_TOKENS >= 4_274
 
 
 def test_the_gate_prices_an_estimate_at_the_lowest_measured_ratio():
@@ -603,16 +806,16 @@ def test_the_gate_prices_an_estimate_at_the_lowest_measured_ratio():
     would pay at ``ESTIMATE_RATIO_FLOOR`` of the estimate. smarter-dev pins the
     same table."""
     assert fold_cost.ESTIMATE_RATIO_FLOOR == 0.78
-    assert fold_cost.break_even_estimated_tokens(warm=True) == 4242
-    assert fold_cost.break_even_estimated_tokens(warm=False) == 17204
+    assert fold_cost.break_even_estimated_tokens(warm=True) == 18377
+    assert fold_cost.break_even_estimated_tokens(warm=False) == 44768
     for tokens, warm, expected in (
-        (4241, True, False),
-        (4242, True, True),
-        (17203, False, False),
-        (17204, False, True),
+        (18376, True, False),
+        (18377, True, True),
+        (44767, False, False),
+        (44768, False, True),
         # A history the true rule would fold, with the estimate not yet clear:
-        (3308, True, False),
-        (13419, False, False),
+        (14334, True, False),
+        (34919, False, False),
     ):
         assert fold_cost.fold_pays_estimated(tokens, warm=warm) is expected
 

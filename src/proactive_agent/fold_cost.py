@@ -15,24 +15,28 @@ hour. Per million tokens, Claude Opus 5.5 (smarter_dev/web/llm_pricing.py):
 S is the tools and instructions that precede the history, P the compaction
 prompt (the only new block), T the thinking the model spends before the note.
 A cold fold is sent with no cache breakpoints at all (``wake_shaped_summary``),
-so nothing is written and nothing is read: the whole request is input, which is
-also the worst case when the cache is only partly gone. The fold pays when
-saving > cost. Warm, that is
+so nothing is written and nothing is read: the whole request is input.
+"Warm" means a wake's own request left the history in the cache within the TTL
+(idle.py prices warm only from a wake's save, never the dream's). A fold priced
+warm that finds the cache gone writes the whole history at the write price,
+which is dearer than the cold price, so the gate does not guess warm. The fold
+pays when saving > cost. Warm, that is
 
     H > (write + output * (N + T) / N) / (write - read) * N
         + (read * S + write * P) / (write - read)
 
-which is a threshold on H alone: 3,308 tokens warm and 13,419 cold, with the
-sizes below. Only the history's size is looked at: the
-saving of later wakes reading a shorter prefix, and of a size compaction that
-does not come, are left out, so the rule errs towards keeping history.
+which is a threshold on H alone: 14,334 tokens warm and 34,919 cold, with the
+sizes below. Only the history's size is looked at: the saving of later wakes
+reading a shorter prefix, and of a size compaction that does not come, are left
+out, so the rule errs towards keeping history. At today's sizes (6-10k real H)
+the idle fold therefore rarely fires; the 24-hour age cap still folds it.
 
 A skipped fold leaves the history verbatim; the 24-hour age cap (idle.py)
 still folds it, whatever it costs. smarter-dev's bot sweep carries a copy of this
 module (``smarter_dev/bot/proactive/fold_cost.py``). The warm half is the same
 in both and a test in each repo pins the same table. The cold half differs on
 purpose: the bot's fold sends no tools and no instructions, so it has no S to
-pay for and keeps the cheaper cold price (about 6.0k tokens).
+pay for and keeps the cheaper cold price (27,541 tokens).
 """
 
 from __future__ import annotations
@@ -44,9 +48,17 @@ CACHE_READ_PRICE = 0.20
 CACHE_WRITE_PRICE = 8.0
 
 # Measured on real runs of the wake-shaped fold (task #532, Opus 5.5):
-# tokens in the tools and instructions ahead of the history, the compaction
-# prompt (the 780-850 tokens the fold newly writes), and what the fold outputs:
-# 480-766 tokens, of which the note is 350-450 and the rest thinking.
+# tokens in the tools and instructions ahead of the history, and the compaction
+# prompt (the 780-850 tokens the fold newly writes).
+# What the fold outputs is from production, not from test histories: the first
+# 8 production folds (Dec 2-3 2026, the live guild) output 3,562-4,274 tokens
+# (the earlier 480-766 came from synthetic 54-message histories and was 5-6
+# times too low), and the one note measured was 8,793 characters, about 2,200
+# tokens. The rule has to hold for the expensive fold, not the mean one, so the
+# output term is the highest seen, rounded up to 4,300 (N + T), and the saving
+# uses the measured note, N = 2,200: THINKING_TOKENS is what is left of the
+# output, not a separate measurement. Re-measure from the ``outcome=`` log line
+# (it carries the real output) when the compaction prompt changes.
 # PREFIX_TOKENS: live wakes before #526 read 7,065 tokens from the cache ahead
 # of the history. #526 (the member-stance section and its tools) grew that
 # prefix by 1,133 tokens, measured in one pod as the same cold request, no
@@ -54,8 +66,8 @@ CACHE_WRITE_PRICE = 8.0
 # 7,065 + 1,133 = 8,198. Re-measure when the system prompt or the tools change.
 PREFIX_TOKENS = 8_198
 PROMPT_TOKENS = 820
-NOTE_TOKENS = 450
-THINKING_TOKENS = 250
+NOTE_TOKENS = 2_200
+THINKING_TOKENS = 2_100
 
 
 def fold_cost(history_tokens: int, *, warm: bool) -> float:

@@ -9,7 +9,11 @@ Two bounds, both ending with the history as its memory note alone:
   cost more than it saves (``fold_cost.fold_pays_estimated``, which allows for
   the size estimate running high) is skipped: the history
   stays verbatim, its idle clock stops until the next write, and the next
-  idle hour sees it with whatever the wakes since added.
+  idle hour sees it with whatever the wakes since added. At the size of the
+  histories production has (6-10k tokens) a fold costs more than it saves
+  (#532: output is 3.6-4.3k tokens, not 700), so the idle fold is rare and
+  the age bound below is what ends most histories; verbatim text still lasts
+  at most 24 hours either way. Priced warm only from a wake's own save.
 - **Age.** No verbatim message stays in the history past
   ``MAX_VERBATIM_AGE`` (24 hours), however busy the guild. The sweep folds a
   history whose oldest verbatim message is ``AGE_MARGIN`` short of that,
@@ -69,7 +73,11 @@ from proactive_agent.agent import (
     purge_agent_history,
 )
 from proactive_agent.errors import exception_trace
-from proactive_agent.fold_cost import fold_pays_estimated
+from proactive_agent.fold_cost import (
+    ESTIMATE_RATIO_FLOOR,
+    break_even_estimated_tokens,
+    fold_pays_estimated,
+)
 from proactive_agent.history import HistoryChecksumError, oldest_verbatim_at
 from proactive_agent.keys import lease_key, privacy_lock_key
 from proactive_agent.models import ANTHROPIC_CACHE_TTL_SECONDS
@@ -85,8 +93,13 @@ logger = logging.getLogger(__name__)
 # minutes of margin, and a sweep tick, keep the fold well inside.
 CACHE_MARGIN = timedelta(minutes=5)
 IDLE_WINDOW = timedelta(seconds=ANTHROPIC_CACHE_TTL_SECONDS) - CACHE_MARGIN
-# Past this much idle time the cache cannot be trusted to hold the history
-# (the worker was down, or the fence busy for long): the fold is sent cold.
+# Past this much time since the last wake-shaped write the cache cannot be
+# trusted to hold the history (the worker was down, or the fence busy for
+# long): the fold is sent cold. Only a wake's own save counts: the dream's
+# request sends other tools and no message breakpoint, so a fold after it
+# finds nothing to read, and a fold sent warm into a miss writes everything
+# at the write price, which is worse than cold (#532, both misses in
+# production).
 WARM_FOR = timedelta(seconds=ANTHROPIC_CACHE_TTL_SECONDS) - timedelta(minutes=2)
 # The longest a verbatim message may stay, and how long before that the sweep
 # folds it. The fold is the normal path; smarter-dev's hourly retention sweep
@@ -172,6 +185,7 @@ class IdleHistoryCompactor:
         self._clock = clock
         self._tick_seconds = tick_seconds
         self._blocked_users = blocked_users
+        self._detail: dict[str, str] = {}
 
     async def run(self, stop: asyncio.Event) -> None:
         await self._repository.index_unindexed(now=self._clock())
@@ -201,6 +215,7 @@ class IdleHistoryCompactor:
             if guild_id not in due
         ]
         outcomes: dict[str, str] = {}
+        self._detail.clear()
         for guild_id in due:
             try:
                 outcomes[guild_id] = await self.compact_guild(guild_id)
@@ -212,10 +227,15 @@ class IdleHistoryCompactor:
                     exception_trace(error),
                 )
                 continue
+            # Numbers only, so the ratio and the cost constants can be checked
+            # from the log (#532): the gate's estimate, what it priced, the
+            # break-even it compared with, warm or cold, its decision, and
+            # what the fold really used.
             logger.info(
-                "proactive idle compaction guild=%s outcome=%s",
+                "proactive idle compaction guild=%s outcome=%s%s",
                 guild_id,
                 outcomes[guild_id],
+                self._detail.pop(guild_id, ""),
             )
         return outcomes
 
@@ -286,19 +306,30 @@ class IdleHistoryCompactor:
         if note_pair is not None:
             compacted, outcome = note_pair, "tail dropped"
         else:
-            warm = (
-                written_at is not None and now - written_at < WARM_FOR.total_seconds()
+            # Warm only from a wake's own save (the dream's does not count).
+            warm_at = await self._repository.warm_state(guild_id)
+            warm = warm_at is not None and now - warm_at < WARM_FOR.total_seconds()
+            estimate = estimated_history_tokens(history)
+            pays = fold_pays_estimated(estimate, warm=warm)
+            gate = (
+                f" estimate={estimate} priced={int(estimate * ESTIMATE_RATIO_FLOOR)}"
+                f" break_even={break_even_estimated_tokens(warm=warm)} warm={warm}"
+                f" decision={'forced' if aged else 'fold' if pays else 'skip'}"
             )
-            if not aged and not fold_pays_estimated(
-                estimated_history_tokens(history), warm=warm
-            ):
+            if not aged and not pays:
                 # Folding would cost more than keeping: the history stays
                 # verbatim and the idle clock stops until the next write. The
                 # age bound is untouched; it folds this history in the end.
                 await self._repository.forget_idle(guild_id)
+                self._detail[guild_id] = gate
                 return "fold skipped: costs more than it saves"
             compacted, usage = await self._fold(guild_id, history, warm=warm)
             outcome = "folded (aged)" if aged else "folded"
+            self._detail[guild_id] = (
+                f"{gate} input={usage['input_tokens']} output={usage['output_tokens']}"
+                f" cache_read={usage['cache_read_tokens']}"
+                f" cache_write={usage['cache_write_tokens']}"
+            )
             await self._record_usage(guild_id, usage)
         await self._writer.save(
             guild_id=guild_id,
