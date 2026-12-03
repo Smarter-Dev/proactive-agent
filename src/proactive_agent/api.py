@@ -124,7 +124,11 @@ class ApplicationAPI:
         passive: bool,
         responses: int,
         entries: list[dict],
+        wake: dict | None = None,
     ) -> None:
+        """Report one attempt's spend. ``wake`` says what woke the agent and
+        what the wake did (ids and counts only); a server from before #528
+        ignores the key, so it is safe to send before the server rolls."""
         await self._request(
             "POST",
             f"/guilds/{guild_id}/channels/guild-wide/proactive-settings/usage",
@@ -134,6 +138,7 @@ class ApplicationAPI:
                 "passive": passive,
                 "responses": responses,
                 "entries": entries,
+                **({"wake": wake} if wake is not None else {}),
             },
         )
 

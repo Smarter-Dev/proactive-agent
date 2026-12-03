@@ -31,6 +31,7 @@ from pydantic_ai.messages import (
     SystemPromptPart,
     TextPart,
     ThinkingPart,
+    ToolCallPart,
     UserPromptPart,
 )
 from pydantic_ai.models import Model
@@ -61,6 +62,45 @@ ZERO_USAGE = {
     "cache_read_tokens": 0,
     "cache_write_tokens": 0,
 }
+
+
+UNKNOWN_TOOL = "unknown_tool"
+# What the usage ledger accepts as a tool name (the web's allow-list).
+_LEDGER_TOOL_NAME = re.compile(r"[0-9A-Za-z_.-]{1,64}")
+
+
+def registered_tool_names(agent) -> frozenset[str] | None:
+    """The names of the tools *agent* was built with, or None when they
+    cannot be read (then only the ledger's own name rule applies)."""
+    try:
+        names = frozenset(agent._function_toolset.tools)
+    except AttributeError:
+        return None
+    return names or None
+
+
+def tool_call_counts(messages, known: frozenset[str] | None = None) -> dict[str, int]:
+    """How many times each tool was called in *messages*, by tool name.
+
+    Names and counts only: the arguments and results (message text, urls)
+    never leave the run. A call the budget refused is still a call the model
+    made, so it counts. A name the agent has no tool for (a model can invent
+    one, or be talked into one) is counted as ``unknown_tool``, so it can
+    neither lose the wake's other details nor put its own text in the ledger.
+    """
+    counts: dict[str, int] = {}
+    for message in messages or ():
+        if not isinstance(message, ModelResponse):
+            continue
+        for part in message.parts:
+            if isinstance(part, ToolCallPart):
+                name = part.tool_name
+                if (known is not None and name not in known) or not (
+                    _LEDGER_TOOL_NAME.fullmatch(name)
+                ):
+                    name = UNKNOWN_TOOL
+                counts[name] = counts.get(name, 0) + 1
+    return counts
 
 
 def usage_dict(usage, messages=None) -> dict:
@@ -1280,6 +1320,9 @@ class KimiAgentRunner:
     # runtime to report and clear.
     model_id: str | None = None
     unreported_usage: dict[str, dict] = field(default_factory=dict)
+    # The tools the last wake's turn called, by name (#528). Empty until a
+    # turn completes; a wake that raises leaves it empty.
+    last_tool_calls: dict[str, int] = field(default_factory=dict)
 
     async def wake(
         self, brief: str | Callable[[list[ModelMessage]], str], deps: AgentDeps
@@ -1288,6 +1331,7 @@ class KimiAgentRunner:
         with, after any compaction: the head of the brief goes whole only to
         a history that no longer holds it (#278)."""
         usage = dict(ZERO_USAGE)
+        self.last_tool_calls = {}
         model = getattr(self.agent, "model", None)
         model_id = self.model_id or getattr(model, "model_name", "unknown")
         try:
@@ -1344,4 +1388,7 @@ class KimiAgentRunner:
             *without_stored_instructions(result.new_messages()),
         ]
         add_usage(usage, usage_dict(result.usage, result.new_messages()))
+        self.last_tool_calls = tool_call_counts(
+            result.new_messages(), registered_tool_names(self.agent)
+        )
         return result.output, usage

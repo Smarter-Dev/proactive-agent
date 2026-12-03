@@ -221,7 +221,14 @@ class AgentEngine:
             reactions=tuple(actions.reactions),
             usage_by_model=usage_by_model,
             details={
-                "agent": {"tool_calls": deps.budget.used, "note": str(note)[:300]},
+                "agent": {
+                    "tool_calls": deps.budget.used,
+                    "note": str(note)[:300],
+                    # Which tools the wake called, for the usage ledger (#528).
+                    "tool_calls_by_name": dict(
+                        getattr(self.agent_runner, "last_tool_calls", None) or {}
+                    ),
+                },
                 "watch_instruction_updates": sum(
                     store.updates for store in instruction_stores.values()
                 ),

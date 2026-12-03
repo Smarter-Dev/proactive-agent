@@ -334,6 +334,53 @@ def _attempt_id(batch: WakeBatch) -> str:
     return f"{batch.wake_id}:{uuid4().hex[:16]}"
 
 
+# What woke the agent, by the kind of notification that did. A mention and a
+# reply are the member's; a watcher summary is the watcher's decision to wake
+# (Jev in production: its own ledger row says which model). The rest keep
+# their kind.
+_TRIGGER_BY_KIND = {
+    "mention": "mention",
+    "reply_to_bot": "reply",
+    "watcher_summary": "watcher",
+}
+
+
+# The web keeps at most this many ids per list; a longer list would make it
+# drop the whole report. The first notification id is the wake id, so it
+# always survives the cut.
+_WAKE_REPORT_ID_LIMIT = 100
+
+
+def _wake_report(
+    batch: WakeBatch, result: ActivationResult | None, outcome: str
+) -> dict:
+    """What woke this wake and what it did, for the usage ledger (#528).
+
+    Ids, kinds and counts only: no message text, names or tool arguments.
+    ``wake_id`` and ``notification_ids`` are the join keys to the bot's
+    watcher row. Without a ``result`` (a wake that raised) the activity keys
+    are left out rather than reported as zero.
+    """
+    waking = [item.envelope for item in batch.waking]
+    report: dict = {
+        "wake_id": batch.wake_id,
+        "outcome": outcome,
+        "triggers": sorted({_TRIGGER_BY_KIND.get(e.kind, e.kind) for e in waking}),
+        "channel_ids": sorted({e.channel_id for e in waking})[:_WAKE_REPORT_ID_LIMIT],
+        "notification_ids": [str(e.notification_id) for e in waking][
+            :_WAKE_REPORT_ID_LIMIT
+        ],
+    }
+    if result is not None:
+        details = result.details or {}
+        report["tool_calls"] = dict(
+            (details.get("agent") or {}).get("tool_calls_by_name") or {}
+        )
+        report["reactions"] = len(result.reactions)
+        report["memory_edits"] = int(details.get("watch_instruction_updates") or 0)
+    return report
+
+
 def _usage_entries(usage_by_model: dict[str, dict] | None) -> list[dict]:
     return [
         {
@@ -1296,7 +1343,11 @@ class GuildRuntime:
         return switched_off
 
     async def _record_usage(
-        self, batch: WakeBatch, result: ActivationResult, responses: int
+        self,
+        batch: WakeBatch,
+        result: ActivationResult,
+        responses: int,
+        outcome: str = "completed",
     ) -> None:
         entries = _usage_entries(result.usage_by_model)
         if entries:
@@ -1307,13 +1358,14 @@ class GuildRuntime:
                 passive=batch.passive,
                 responses=responses,
                 entries=entries,
+                wake=_wake_report(batch, result, outcome),
             )
 
     async def _record_usage_best_effort(
         self, batch: WakeBatch, result: ActivationResult
     ) -> None:
         try:
-            await self._record_usage(batch, result, 0)
+            await self._record_usage(batch, result, 0, outcome="failed")
         except Exception as error:  # noqa: BLE001 — the wake's error goes on
             logger.error(
                 "proactive wake usage report failed guild=%s wake=%s\n%s",
@@ -1341,6 +1393,7 @@ class GuildRuntime:
                 passive=batch.passive,
                 responses=0,
                 entries=entries,
+                wake=_wake_report(batch, None, "failed"),
             )
         except Exception as error:  # noqa: BLE001
             logger.error(
