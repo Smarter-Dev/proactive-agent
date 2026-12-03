@@ -345,6 +345,12 @@ _TRIGGER_BY_KIND = {
 }
 
 
+# The web keeps at most this many ids per list; a longer list would make it
+# drop the whole report. The first notification id is the wake id, so it
+# always survives the cut.
+_WAKE_REPORT_ID_LIMIT = 100
+
+
 def _wake_report(
     batch: WakeBatch, result: ActivationResult | None, outcome: str
 ) -> dict:
@@ -360,8 +366,10 @@ def _wake_report(
         "wake_id": batch.wake_id,
         "outcome": outcome,
         "triggers": sorted({_TRIGGER_BY_KIND.get(e.kind, e.kind) for e in waking}),
-        "channel_ids": sorted({e.channel_id for e in waking}),
-        "notification_ids": [str(e.notification_id) for e in waking],
+        "channel_ids": sorted({e.channel_id for e in waking})[:_WAKE_REPORT_ID_LIMIT],
+        "notification_ids": [str(e.notification_id) for e in waking][
+            :_WAKE_REPORT_ID_LIMIT
+        ],
     }
     if result is not None:
         details = result.details or {}

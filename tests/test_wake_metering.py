@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import fakeredis.aioredis
 import jsonschema
@@ -262,6 +263,103 @@ async def test_a_failed_wake_reports_its_trigger_without_inventing_activity(
         "channel_ids": [CHANNEL],
         "notification_ids": [wake.wake_id],
     }
+
+
+def invented_tools_model(*names: str) -> FunctionModel:
+    """A model that calls a real tool, then tools the agent does not have."""
+
+    def respond(messages, info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart("read_page", {"url": "https://example.test"}),
+                    *(ToolCallPart(name, {}) for name in names),
+                ],
+                usage=FIRST,
+            )
+        return ModelResponse(parts=[TextPart("done")], usage=SECOND)
+
+    return FunctionModel(respond, model_name=AGENT)
+
+
+@pytest.mark.parametrize(
+    "invented",
+    ["mcp:server_tool", "a tool with spaces", "x" * 65, "naïve_tool"],
+)
+async def test_a_tool_the_agent_does_not_have_is_counted_as_unknown_tool(
+    runtime_and_api, invented
+):
+    use, api, writer = runtime_and_api
+    wake = batch()
+
+    await use(invented_tools_model(invented)).process(wake)
+    await writer.close(timeout=1)
+
+    [report] = api.usage_reports
+    # The wake object is still there, and the invented name is not.
+    assert report["wake"]["tool_calls"] == {"read_page": 1, "unknown_tool": 1}
+    assert invented not in json.dumps(report["wake"])
+
+
+async def test_unknown_tool_names_are_pooled_into_one_count(runtime_and_api):
+    use, api, writer = runtime_and_api
+
+    await use(invented_tools_model("mcp:a", "mcp:b", "mcp:a")).process(batch())
+    await writer.close(timeout=1)
+
+    [report] = api.usage_reports
+    assert report["wake"]["tool_calls"] == {"read_page": 1, "unknown_tool": 3}
+
+
+def test_a_well_formed_name_the_agent_has_no_tool_for_is_unknown_too():
+    from proactive_agent.agent import tool_call_counts
+
+    messages = [
+        ModelResponse(
+            parts=[ToolCallPart("read_page", {}), ToolCallPart("well_formed", {})]
+        )
+    ]
+
+    assert tool_call_counts(messages, frozenset({"read_page"})) == {
+        "read_page": 1,
+        "unknown_tool": 1,
+    }
+    # Without a tool list only the ledger's own name rule applies.
+    assert tool_call_counts(messages) == {"read_page": 1, "well_formed": 1}
+
+
+def test_a_long_wake_keeps_its_wake_id_and_stays_within_the_web_limits():
+    from proactive_agent.runtime import _wake_report
+
+    wake = _several_notifications_batch()
+    template = wake.waking[0]
+    many = [
+        StreamNotification(
+            stream_id=f"{i}-0",
+            envelope=template.envelope.model_copy(
+                update={
+                    "notification_id": uuid4(),
+                    "channel_id": str(1000 + i),
+                }
+            ),
+        )
+        for i in range(150)
+    ]
+    long_wake = WakeBatch(
+        guild_id=GUILD,
+        wake_id=str(many[0].envelope.notification_id),
+        ready_ids=[],
+        waking=many,
+        pending=[],
+        dropped=0,
+    )
+
+    report = _wake_report(long_wake, None, "completed")
+
+    assert len(report["notification_ids"]) == 100
+    assert len(report["channel_ids"]) == 100
+    # The wake id is the first notification, so the cut never loses it.
+    assert report["notification_ids"][0] == report["wake_id"]
 
 
 def test_reactions_and_memory_edits_are_counted():

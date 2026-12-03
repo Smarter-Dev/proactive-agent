@@ -64,19 +64,42 @@ ZERO_USAGE = {
 }
 
 
-def tool_call_counts(messages) -> dict[str, int]:
+UNKNOWN_TOOL = "unknown_tool"
+# What the usage ledger accepts as a tool name (the web's allow-list).
+_LEDGER_TOOL_NAME = re.compile(r"[0-9A-Za-z_.-]{1,64}")
+
+
+def registered_tool_names(agent) -> frozenset[str] | None:
+    """The names of the tools *agent* was built with, or None when they
+    cannot be read (then only the ledger's own name rule applies)."""
+    try:
+        names = frozenset(agent._function_toolset.tools)
+    except AttributeError:
+        return None
+    return names or None
+
+
+def tool_call_counts(messages, known: frozenset[str] | None = None) -> dict[str, int]:
     """How many times each tool was called in *messages*, by tool name.
 
     Names and counts only: the arguments and results (message text, urls)
     never leave the run. A call the budget refused is still a call the model
-    made, so it counts."""
+    made, so it counts. A name the agent has no tool for (a model can invent
+    one, or be talked into one) is counted as ``unknown_tool``, so it can
+    neither lose the wake's other details nor put its own text in the ledger.
+    """
     counts: dict[str, int] = {}
     for message in messages or ():
         if not isinstance(message, ModelResponse):
             continue
         for part in message.parts:
             if isinstance(part, ToolCallPart):
-                counts[part.tool_name] = counts.get(part.tool_name, 0) + 1
+                name = part.tool_name
+                if (known is not None and name not in known) or not (
+                    _LEDGER_TOOL_NAME.fullmatch(name)
+                ):
+                    name = UNKNOWN_TOOL
+                counts[name] = counts.get(name, 0) + 1
     return counts
 
 
@@ -1365,5 +1388,7 @@ class KimiAgentRunner:
             *without_stored_instructions(result.new_messages()),
         ]
         add_usage(usage, usage_dict(result.usage, result.new_messages()))
-        self.last_tool_calls = tool_call_counts(result.new_messages())
+        self.last_tool_calls = tool_call_counts(
+            result.new_messages(), registered_tool_names(self.agent)
+        )
         return result.output, usage
