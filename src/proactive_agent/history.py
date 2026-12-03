@@ -36,6 +36,9 @@ logger = logging.getLogger(__name__)
 # A new history write (ARGV[3] = its epoch seconds, ARGV[4] = the fresh flag)
 # restarts the guild's idle clock in KEYS[3] in the same step; a reload that
 # only re-caches a stored copy passes ARGV[3] = "" and leaves the clock alone.
+# ARGV[5] is the epoch seconds of a wake-shaped write (the wake's own request
+# left its prompt in the model's cache) and sets ``warm_at``; "" for any other
+# write (the dream's, the idle fold's), which leaves ``warm_at`` where it was.
 _CACHE_IF_NEWER_LUA = """
 if redis.call('EXISTS', KEYS[2]) == 1 then
   return 0
@@ -50,6 +53,9 @@ end
 redis.call('SET', KEYS[1], ARGV[1])
 if ARGV[3] ~= '' then
   redis.call('HSET', KEYS[3], 'written_at', ARGV[3], 'fresh', ARGV[4])
+  if ARGV[5] ~= '' then
+    redis.call('HSET', KEYS[3], 'warm_at', ARGV[5])
+  end
 end
 return 1
 """
@@ -249,6 +255,7 @@ class GuildHistoryRepository:
         *,
         written_at: float | None = None,
         freshly_compacted: bool = False,
+        warm_at: float | None = None,
     ) -> bool:
         """Set the v1 key only if it holds an older revision (or nothing).
 
@@ -257,7 +264,10 @@ class GuildHistoryRepository:
         clock restarts there (index first, so a failure between the two can
         only make the sweep look sooner). Without it the snapshot is a
         stored copy re-cached; the clock is only started if the guild has
-        none.
+        none. ``warm_at`` (only with ``written_at``) marks the write as
+        wake-shaped: the model's cache holds that wake's prompt from then, and
+        ``warm_state`` reads it back. A write without it (the dream's, the
+        fold's own) restarts the idle clock but not this one.
         """
         if not snapshot_is_valid(snapshot):
             raise ValueError("refusing to cache history with an invalid checksum")
@@ -281,6 +291,7 @@ class GuildHistoryRepository:
                 snapshot.revision,
                 "" if written_at is None else repr(written_at),
                 "1" if freshly_compacted else "0",
+                "" if warm_at is None or written_at is None else repr(warm_at),
             )
         )
 
@@ -364,6 +375,20 @@ class GuildHistoryRepository:
         except (KeyError, ValueError):
             written_at = await self._redis.zscore(HISTORY_IDLE_INDEX_KEY, guild_id)
         return written_at, meta.get("fresh") == "1"
+
+    async def warm_state(self, guild_id: str) -> float | None:
+        """Epoch of the last wake-shaped write, or None. Only a wake's own
+        request leaves the cache an idle fold reads: the dream sends other
+        tools and no message breakpoint, so its save is idle-clock only. A
+        guild whose meta hash predates this field reads None, which prices the
+        fold cold (the safe side)."""
+        raw = await self._redis.hget(history_meta_key(guild_id), "warm_at")
+        if raw is None:
+            return None
+        try:
+            return float(raw)
+        except ValueError:
+            return None
 
     async def stored_revision(self, guild_id: str) -> int:
         """The highest revision either store holds, read without parsing the
@@ -582,13 +607,21 @@ class DebouncedHistoryWriter:
         history: list[dict],
         previous_revision: int,
         freshly_compacted: bool = False,
+        wake_shaped: bool = False,
     ) -> HistorySnapshot:
+        """``wake_shaped`` is for a wake's own save only: it is what the idle
+        fold prices as warm from. The dream's and the fold's saves leave it
+        off, so a fold after them is priced cold."""
         if self._closed:
             raise RuntimeError("history writer is closed")
         history = scrub_history(history, self._blocked_users)
         snapshot = build_snapshot(guild_id, history, revision=previous_revision + 1)
+        now = time.time()
         if not await self._repository.cache(
-            snapshot, written_at=time.time(), freshly_compacted=freshly_compacted
+            snapshot,
+            written_at=now,
+            freshly_compacted=freshly_compacted,
+            warm_at=now if wake_shaped else None,
         ):
             raise StaleHistoryError(
                 f"proactive history revision {snapshot.revision} is stale "

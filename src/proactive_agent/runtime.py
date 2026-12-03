@@ -797,6 +797,7 @@ class GuildRuntime:
                 history=history,
                 previous_revision=self.history_revision,
                 freshly_compacted=freshly_compacted,
+                wake_shaped=True,
             )
         except StaleHistoryError:
             # Someone else (another replica, or a purge) stored a newer
