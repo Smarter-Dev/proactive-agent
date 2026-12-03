@@ -36,7 +36,7 @@ from proactive_agent.engine import AgentEngine, SkimRunner
 from proactive_agent.history import DebouncedHistoryWriter, GuildHistoryRepository
 from proactive_agent.idle import IdleHistoryCompactor
 from proactive_agent.parity import ProactiveDeps
-from proactive_agent.queue import RedisWakeQueue
+from proactive_agent.queue import RedisWakeQueue, StreamNotification, WakeBatch
 
 AGENT = "claude-opus-5-5"
 SUMMARIZER = "claude-haiku-5-5"
@@ -155,6 +155,140 @@ async def test_a_wake_that_fails_reports_what_the_provider_billed(runtime_and_ap
     # The retry ran the model again: its report must not replay the first's.
     assert first["wake_id"] != retry["wake_id"]
     assert runtime.engine.agent_runner.unreported_usage == {}
+
+
+def _several_notifications_batch() -> WakeBatch:
+    """A wake batch of a mention, a reply and a watcher summary, in two
+    channels, with a non-waking notification pending."""
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    def envelope(kind, channel_id, *, wakes=True):
+        return NotificationEnvelope(
+            schema_version=1,
+            notification_id=uuid4(),
+            guild_id=GUILD,
+            channel_id=channel_id,
+            channel_name="general",
+            kind=kind,
+            created_at=datetime.now(UTC),
+            body="PRIVATE message text from somebody",
+            message_ids=("1",),
+            wakes=wakes,
+            passive=False,
+            watcher_usage={},
+            trace_id=uuid4(),
+        )
+
+    waking = [
+        StreamNotification(stream_id=f"{i}-0", envelope=e)
+        for i, e in enumerate(
+            [
+                envelope("mention", CHANNEL),
+                envelope("reply_to_bot", CHANNEL),
+                envelope("watcher_summary", "777"),
+            ]
+        )
+    ]
+    return WakeBatch(
+        guild_id=GUILD,
+        wake_id=str(waking[0].envelope.notification_id),
+        ready_ids=[],
+        waking=waking,
+        pending=[envelope("mode_change", "888", wakes=False)],
+        dropped=0,
+    )
+
+
+async def test_a_wake_reports_what_woke_it_and_what_it_did(runtime_and_api):
+    use, api, writer = runtime_and_api
+    wake = batch()
+
+    await use(agent_model()).process(wake)
+    await writer.close(timeout=1)
+
+    [report] = api.usage_reports
+    assert report["wake"] == {
+        "wake_id": wake.wake_id,
+        "outcome": "completed",
+        "triggers": ["mention"],
+        "channel_ids": [CHANNEL],
+        "notification_ids": [wake.wake_id],
+        "tool_calls": {"read_page": 1},
+        "reactions": 0,
+        "memory_edits": 0,
+    }
+    # The attempt's row id is the wake id and an attempt suffix, so the
+    # wake id in the report is the join key to the bot's watcher row.
+    assert report["wake_id"].startswith(f"{report['wake']['wake_id']}:")
+
+
+async def test_every_trigger_and_channel_of_a_batch_is_reported(runtime_and_api):
+    use, api, writer = runtime_and_api
+    wake = _several_notifications_batch()
+
+    await use(agent_model()).process(wake)
+    await writer.close(timeout=1)
+
+    [report] = api.usage_reports
+    sent = report["wake"]
+    assert sent["triggers"] == ["mention", "reply", "watcher"]
+    assert sent["channel_ids"] == sorted([CHANNEL, "777"])
+    assert sent["notification_ids"] == [
+        str(item.envelope.notification_id) for item in wake.waking
+    ]
+    # Only what woke the agent: the pending mode change is context.
+    assert "888" not in sent["channel_ids"]
+    # Ids, kinds and counts only: nothing a member wrote.
+    assert "PRIVATE" not in json.dumps(sent)
+
+
+async def test_a_failed_wake_reports_its_trigger_without_inventing_activity(
+    runtime_and_api,
+):
+    use, api, writer = runtime_and_api
+    runtime = use(agent_model(fail_second=True))
+    wake = batch()
+
+    with pytest.raises(ModelHTTPError):
+        await runtime.process(wake)
+    await writer.close(timeout=1)
+
+    [report] = api.usage_reports
+    assert report["wake"] == {
+        "wake_id": wake.wake_id,
+        "outcome": "failed",
+        "triggers": ["mention"],
+        "channel_ids": [CHANNEL],
+        "notification_ids": [wake.wake_id],
+    }
+
+
+def test_reactions_and_memory_edits_are_counted():
+    from proactive_agent.runtime import _wake_report
+    from proactive_agent.types import ActivationResult, ProposedReaction
+
+    result = ActivationResult(
+        responses=[],
+        input_tokens=0,
+        output_tokens=0,
+        cache_read_tokens=0,
+        model_id=AGENT,
+        reactions=(
+            ProposedReaction(channel_id=CHANNEL, message_id="1", emoji="x"),
+            ProposedReaction(channel_id=CHANNEL, message_id="2", emoji="y"),
+        ),
+        details={
+            "agent": {"tool_calls": 3, "tool_calls_by_name": {"react_to_message": 2}},
+            "watch_instruction_updates": 1,
+        },
+    )
+
+    report = _wake_report(batch(), result, "completed")
+
+    assert report["tool_calls"] == {"react_to_message": 2}
+    assert report["reactions"] == 2
+    assert report["memory_edits"] == 1
 
 
 async def test_watcher_usage_with_requests_crosses_the_contract():

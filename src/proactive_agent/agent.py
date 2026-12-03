@@ -31,6 +31,7 @@ from pydantic_ai.messages import (
     SystemPromptPart,
     TextPart,
     ThinkingPart,
+    ToolCallPart,
     UserPromptPart,
 )
 from pydantic_ai.models import Model
@@ -61,6 +62,22 @@ ZERO_USAGE = {
     "cache_read_tokens": 0,
     "cache_write_tokens": 0,
 }
+
+
+def tool_call_counts(messages) -> dict[str, int]:
+    """How many times each tool was called in *messages*, by tool name.
+
+    Names and counts only: the arguments and results (message text, urls)
+    never leave the run. A call the budget refused is still a call the model
+    made, so it counts."""
+    counts: dict[str, int] = {}
+    for message in messages or ():
+        if not isinstance(message, ModelResponse):
+            continue
+        for part in message.parts:
+            if isinstance(part, ToolCallPart):
+                counts[part.tool_name] = counts.get(part.tool_name, 0) + 1
+    return counts
 
 
 def usage_dict(usage, messages=None) -> dict:
@@ -1280,6 +1297,9 @@ class KimiAgentRunner:
     # runtime to report and clear.
     model_id: str | None = None
     unreported_usage: dict[str, dict] = field(default_factory=dict)
+    # The tools the last wake's turn called, by name (#528). Empty until a
+    # turn completes; a wake that raises leaves it empty.
+    last_tool_calls: dict[str, int] = field(default_factory=dict)
 
     async def wake(
         self, brief: str | Callable[[list[ModelMessage]], str], deps: AgentDeps
@@ -1288,6 +1308,7 @@ class KimiAgentRunner:
         with, after any compaction: the head of the brief goes whole only to
         a history that no longer holds it (#278)."""
         usage = dict(ZERO_USAGE)
+        self.last_tool_calls = {}
         model = getattr(self.agent, "model", None)
         model_id = self.model_id or getattr(model, "model_name", "unknown")
         try:
@@ -1344,4 +1365,5 @@ class KimiAgentRunner:
             *without_stored_instructions(result.new_messages()),
         ]
         add_usage(usage, usage_dict(result.usage, result.new_messages()))
+        self.last_tool_calls = tool_call_counts(result.new_messages())
         return result.output, usage
