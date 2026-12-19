@@ -36,10 +36,22 @@ from proactive_agent.queue import StreamNotification, WakeBatch
 
 
 class WorkerDiscord(FakeDiscordServer):
-    """The fixture's Discord, also answering the runtime's channel reads."""
+    """The fixture's Discord, also answering the runtime's channel reads;
+    it fails with a server error for each message in ``failing_message_ids``."""
+
+    def __init__(
+        self,
+        records: dict[str, dict] | None = None,
+        failing_message_ids: frozenset[str] = frozenset(),
+    ):
+        super().__init__(records)
+        self.failing_message_ids = failing_message_ids
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if path.rsplit("/", 1)[-1] in self.failing_message_ids:
+            self.requests.append(path)
+            return httpx.Response(500, json={})
         channel = {"id": CHANNEL, "name": "general", "type": 0, "guild_id": GUILD}
         if path == f"/api/v10/channels/{CHANNEL}":
             self.requests.append(path)
@@ -54,13 +66,18 @@ class Guild:
     """One guild's stores (Redis, the application API) and its list; each
     ``worker()`` is a fresh process that loads the history from them."""
 
-    def __init__(self, records: dict[str, dict] | None = None):
+    def __init__(
+        self,
+        records: dict[str, dict] | None = None,
+        failing_message_ids: frozenset[str] = frozenset(),
+    ):
         self.redis = fakeredis.aioredis.FakeRedis()
         self.api = ListAPI()
         self.api.addenda[GUILD] = {CHANNEL: ""}
         self.api.blocked = {"revision": 1, "user_ids": []}
         self.blocked = BlockedUsers(self.api, self.redis)
         self.records = records
+        self.failing_message_ids = failing_message_ids
 
     async def set_list(self, **listing) -> None:
         await switch_list(self.blocked, self.api, **listing)
@@ -89,7 +106,9 @@ class Worker:
             repository, guild.api, debounce_seconds=0, blocked_users=guild.blocked
         )
         runtime = make_runtime(guild.redis, guild.api, repository, writer)
-        discord = WorkerDiscord(guild.records).client(guild.blocked)
+        discord = WorkerDiscord(guild.records, guild.failing_message_ids).client(
+            guild.blocked
+        )
         await discord.identify()
         worker = cls(guild, runtime, writer, discord)
         model = FunctionModel(worker.respond)

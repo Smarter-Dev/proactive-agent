@@ -35,9 +35,11 @@ TRANSCRIPT_LINE_START = re.compile(r"^(?:\[[^\]\n]*\] )?\[id=")
 # A notification line as a brief renders it: ``[#channel] [stamp, kind]
 # body``, the stamp ``HH:MM UTC`` (worker) or ISO (embedded bot), the
 # channel part absent for a notification with none, and an embedded bot's
-# ``[channel_id=…]`` part optional.
+# ``[channel_id=…]`` part optional. A channel's label is its name as Discord
+# gives it, brackets included (a forum post titled ``Help [Python]``), so it
+# runs to the first ``] `` that the rest of the header follows.
 NOTIFICATION_HEADER = re.compile(
-    r"^(?:\[#(?P<channel>[^\]\n]*)\] )?"
+    r"^(?:\[#(?P<channel>[^\n]*?)\] )?"
     r"(?:\[channel_id=(?P<channel_id>[0-9]{15,22})\] )?"
     rf"\[(?P<stamp>\d{{2}}:\d{{2}} UTC|{ISO_STAMP}), (?P<kind>\w+)\] "
 )
@@ -47,9 +49,12 @@ INSTRUCTIONS_HEADING = "YOUR WATCH INSTRUCTIONS BY CHANNEL:"
 # wrote it for a notification with no channel name (the id alone).
 _CHANNEL_WITH_ID = re.compile(r"^.*, channel_id=([0-9]{15,22})$")
 _CHANNEL_ID = re.compile(r"^[0-9]{15,22}$")
-# On a notification's first line, all written by the bot except names: the
-# sender's metadata, then the id of the message. A name can imitate the
-# metadata only before the real one, so the last match counts.
+# On a notification's opening, all written by the bot except names and the
+# quoted preview of the bot's own message: the sender's metadata, then the
+# id of the message. The opening runs from the header line to the first line
+# naming a sent message, since a preview holding a newline puts that id on a
+# later line. A name can imitate the metadata only before the real one, so
+# the last match on that line counts.
 _SENT_MESSAGE = re.compile(r" (?:in|with) message id=([0-9]{15,22}) \(sent_at=")
 _SENDER = re.compile(r"\(username [^,\n]*, id ([0-9]{15,22})")
 
@@ -104,9 +109,9 @@ def saved_notifications(text: str) -> list[SavedNotification]:
 def _notification(header: re.Match | None, lines: list[str]) -> SavedNotification:
     if header is None:
         return SavedNotification(None, tuple(lines))
-    first_line = lines[0]
-    sent = list(_SENT_MESSAGE.finditer(first_line))
-    senders = list(_SENDER.finditer(first_line, 0, sent[-1].start())) if sent else []
+    opening = _opening(lines)
+    sent = list(_SENT_MESSAGE.finditer(opening))
+    senders = list(_SENDER.finditer(opening, 0, sent[-1].start())) if sent else []
     return SavedNotification(
         header["kind"],
         tuple(lines),
@@ -116,6 +121,15 @@ def _notification(header: re.Match | None, lines: list[str]) -> SavedNotificatio
         message_id=sent[-1][1] if sent else None,
         author_id=senders[-1][1] if senders else None,
     )
+
+
+def _opening(lines: list[str]) -> str:
+    """The notification's lines up to the first that names a sent message;
+    the header line alone when none does."""
+    for index, line in enumerate(lines):
+        if _SENT_MESSAGE.search(line):
+            return "\n".join(lines[: index + 1])
+    return lines[0]
 
 
 @dataclass(frozen=True)
