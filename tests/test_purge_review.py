@@ -19,6 +19,7 @@ from purge_fakes import (
     FakeAPI,
     batch,
     bot_group_done,
+    confirmed_mention,
     dump,
     make_runtime,
     raw_history_with_target,
@@ -189,7 +190,11 @@ def real_runtime(redis_client, api, queue, seen, blocked_users):
     repository = GuildHistoryRepository(redis_client, api)
     runtime = make_runtime(redis_client, api, repository, None)
     runtime.engine = engine
-    runtime.discord = SimpleNamespace(channel=channel, channel_history=channel_history)
+    runtime.discord = SimpleNamespace(
+        channel=channel,
+        channel_history=channel_history,
+        fetch_message=confirmed_mention,
+    )
     runtime.queue = queue
     runtime.image_capabilities = SimpleNamespace(review=None, generate=None)
     runtime.blocked_users = blocked_users

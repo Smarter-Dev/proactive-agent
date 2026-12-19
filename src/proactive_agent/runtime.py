@@ -30,7 +30,7 @@ from proactive_agent.brief import Channels, memory_changes, recipe_changes, told
 from proactive_agent.channel_mentions import channel_names, link_parts, names_a_channel
 from proactive_agent.contracts import ControlCommand, NotificationEnvelope
 from proactive_agent.discord import DiscordRESTError
-from proactive_agent.engine import AgentEngine, render_notifications
+from proactive_agent.engine import AgentEngine
 from proactive_agent.environment import ChannelEnvironment, InstructionStore
 from proactive_agent.errors import exception_trace
 from proactive_agent.history import (
@@ -45,6 +45,13 @@ from proactive_agent.keys import (
     history_invalid_key,
     history_key,
     purge_epoch_key,
+)
+from proactive_agent.legacy_recheck import recheck_unledgered_reads
+from proactive_agent.message_privacy import LedgeredText
+from proactive_agent.notification_privacy import (
+    CheckedNotification,
+    check_notifications,
+    render_checked_notifications,
 )
 from proactive_agent.optout_gate import (
     SNOWFLAKE_PATTERN,
@@ -113,16 +120,22 @@ HIDDEN_POST_TITLE = "a post by someone who opted out"
 def thread_title(
     post: dict, blocked_users=None, *, fallback: str = "untitled post"
 ) -> str:
-    """A thread's title as a model may see it: hidden when its author opted
-    out."""
-    owner_id = post.get("owner_id")
-    if (
-        owner_id is not None
-        and blocked_users is not None
-        and blocked_users.is_blocked(owner_id, post.get("id"))
-    ):
+    """A thread's title as a model may see it (title_hidden)."""
+    if title_hidden(post, blocked_users):
         return HIDDEN_POST_TITLE
     return post.get("name") or post.get("id") or fallback
+
+
+def title_hidden(thread: dict, blocked_users) -> bool:
+    """Whether a thread's title is withheld: it is its author's words, never
+    addressed to the bot, so a member who opted out or allows only
+    addressed messages has it hidden."""
+    owner_id = thread.get("owner_id")
+    return (
+        owner_id is not None
+        and blocked_users is not None
+        and blocked_users.hides_message(owner_id, thread.get("id"), addressed=False)
+    )
 
 
 def thread_label(post: dict, parent: dict, blocked_users=None) -> str:
@@ -187,13 +200,7 @@ def _channel_detail_lines(channel: dict, parent: dict | None, blocked_users) -> 
     kind = channel.get("type")
     in_forum = parent is not None and parent.get("type") in FORUM_CHANNEL_TYPES
     name = channel.get("name") or channel.get("id")
-    owner_id = channel.get("owner_id")
-    if (
-        kind in THREAD_CHANNEL_TYPES
-        and owner_id is not None
-        and blocked_users is not None
-        and blocked_users.is_blocked(owner_id, channel.get("id"))
-    ):
+    if kind in THREAD_CHANNEL_TYPES and title_hidden(channel, blocked_users):
         name = HIDDEN_POST_TITLE
     label = "forum post" if in_forum else CHANNEL_KINDS.get(kind, "channel")
     lines = [f"#{name} (channel_id {channel.get('id')}): {label}"]
@@ -531,7 +538,9 @@ class GuildRuntime:
             )
 
         await self._load_history()
+        await self._recheck_unledgered_history()
         self._scrub_runner_history()
+        checked_notifications = await self._checked_notifications(notifications)
         if (
             not self.memory_refreshed_at
             or time.monotonic() - self.memory_refreshed_at >= MEMORY_REFRESH_SECONDS
@@ -670,15 +679,17 @@ class GuildRuntime:
                 return f"Monitoring mode set to active for {minutes} minutes."
             return "Monitoring mode set to passive."
 
-        async def drain_notifications() -> str:
+        async def drain_notifications() -> str | LedgeredText:
             arrived, dropped = await self.queue.drain_midrun(batch)
-            arrived = tuple(self._without_blocked(arrived))
-            if not arrived:
+            checked = await self._checked_notifications(self._without_blocked(arrived))
+            if not checked:
                 return "No new notifications."
             # The tools and dispatch read this same dict, so a post that
             # arrived mid-wake can be answered in this wake.
-            await admit_posts([envelope.channel_id for envelope in arrived])
-            return render_notifications(arrived, dropped)
+            await admit_posts(
+                [notification.envelope.channel_id for notification in checked]
+            )
+            return render_checked_notifications(checked, dropped)
 
         async def admit_channel(channel_id: str) -> None:
             await admit_posts([str(channel_id)])
@@ -718,7 +729,7 @@ class GuildRuntime:
         self.engine.agent_runner.on_compacted = self._save_compacted
         try:
             result = await self.engine.wake(
-                notifications=tuple(notifications),
+                notifications=tuple(checked_notifications),
                 dropped=batch.dropped,
                 enabled_channels=enabled_channels,
                 instruction_stores=instruction_stores,
@@ -867,6 +878,36 @@ class GuildRuntime:
                 continue
             kept.append(notification)
         return kept
+
+    async def _checked_notifications(self, notifications) -> list[CheckedNotification]:
+        """The notifications checked with Discord against the list
+        (notification_privacy); with no list, read unverified."""
+        if self.blocked_users is None:
+            return [CheckedNotification.unchecked(item) for item in notifications]
+        return await check_notifications(
+            notifications,
+            discord=self.discord,
+            blocked_users=self.blocked_users,
+            guild_id=self.guild_id,
+        )
+
+    async def _recheck_unledgered_history(self) -> None:
+        """Ask Discord about channel reads saved without a message ledger,
+        so a selective member's mentions and replies in them stay. Runs
+        before the scrub, which withholds whatever stays unconfirmed."""
+        if self.blocked_users is None or not self.engine.agent_runner.history:
+            return
+        dumped = json.loads(
+            ModelMessagesTypeAdapter.dump_json(self.engine.agent_runner.history)
+        )
+        rechecked = await recheck_unledgered_reads(
+            dumped, self.discord, self.blocked_users
+        )
+        if rechecked != dumped:
+            # Metadata only: the text the model saw is unchanged.
+            self.engine.agent_runner.history = list(
+                ModelMessagesTypeAdapter.validate_python(rechecked)
+            )
 
     def _scrub_runner_history(self) -> None:
         """Blank opted-out members in the history the model is about to see.

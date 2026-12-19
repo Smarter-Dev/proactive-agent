@@ -14,7 +14,15 @@ from uuid import uuid4
 import fakeredis.aioredis
 import httpx
 import pytest
-from purge_fakes import CHANNEL, GUILD, TARGET, FakeAPI, batch, make_runtime
+from purge_fakes import (
+    CHANNEL,
+    GUILD,
+    TARGET,
+    FakeAPI,
+    UserBlockList,
+    batch,
+    make_runtime,
+)
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -237,7 +245,7 @@ def test_a_copy_the_opt_out_scrub_shortened_stays_open():
     text = f"Use this when <@{TARGET}> posts.\n\nThank <@{TARGET}>."
     copied = memory_note_pair(f"Notes.\n\n{format_opened_recipe(welcome(text=text))}")
     note = copied[0].parts[0].content
-    copied[0].parts[0].content = scrub_blocked_ids(note, Blocks(TARGET))
+    copied[0].parts[0].content = scrub_blocked_ids(note, UserBlockList(TARGET))
     assert TARGET not in copied[0].parts[0].content
     assert opened_recipes(copied) == {WELCOME_ID: (1, "Welcome")}
 
@@ -479,14 +487,6 @@ def test_runtime_deps_carry_open_recipe():
     assert "open_recipe" in deps
 
 
-class Blocks:
-    def __init__(self, *user_ids):
-        self.user_ids = set(user_ids)
-
-    def is_blocked(self, user_id, message_id=None):
-        return str(user_id) in self.user_ids
-
-
 async def test_a_recipe_reaches_the_model_without_an_opted_out_members_id():
     redis_client = fakeredis.aioredis.FakeRedis(decode_responses=False)
     text = f"Use this when <@{TARGET}> posts a release.\n\nThank <@{TARGET}>."
@@ -495,7 +495,7 @@ async def test_a_recipe_reaches_the_model_without_an_opted_out_members_id():
     runtime, writer = real_runtime(
         redis_client, api, [("open_recipe", {"name": "Welcome"}), None], seen
     )
-    runtime.blocked_users = Blocks(TARGET)
+    runtime.blocked_users = UserBlockList(TARGET)
 
     await runtime.process(batch())
 

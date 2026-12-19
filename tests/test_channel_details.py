@@ -12,13 +12,12 @@ and closes it after the wake's messages are sent.
 from __future__ import annotations
 
 import logging
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import unquote
 
 import fakeredis.aioredis
 import httpx
-from purge_fakes import CHANNEL, TARGET, batch
+from purge_fakes import CHANNEL, TARGET, UserBlockList, batch
 from test_brief_head import list_runtime
 from test_forum_posts import (
     FakeEngine,
@@ -290,9 +289,7 @@ async def test_an_opted_out_members_id_is_scrubbed():
         TEXT: {**CHANNELS[TEXT], "topic": f"Ask <@{TARGET}> or {TARGET} for help."},
         THREAD: {**CHANNELS[THREAD], "owner_id": TARGET},
     }
-    blocked = SimpleNamespace(
-        is_blocked=lambda user_id, _message_id=None: str(user_id) == TARGET
-    )
+    blocked = UserBlockList(TARGET)
     details, _, _ = await details_for([text_row()], blocked=blocked, channels=channels)
 
     for result in (await details(TEXT), await details(THREAD)):

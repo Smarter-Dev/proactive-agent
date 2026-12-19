@@ -18,6 +18,7 @@ from uuid import uuid4
 import httpx
 import pre_forum
 import pytest
+from purge_fakes import UserBlockList, confirmed_mention
 
 from proactive_agent.agent import ToolBudget
 from proactive_agent.api import ApplicationAPI
@@ -212,6 +213,7 @@ def make_runtime(rows, *, own_rows=None, engine=None, discord_errors=()):
         api=api,
         discord=SimpleNamespace(
             channel=channel,
+            fetch_message=confirmed_mention,
             send_message=AsyncMock(return_value={"id": "1"}),
             add_reaction=AsyncMock(),
             send_files=AsyncMock(),
@@ -392,7 +394,7 @@ async def test_a_failure_notice_with_only_a_forum_on_and_no_post_is_skipped():
 
 def test_an_opted_out_authors_post_title_is_hidden():
     post = {**CHANNELS[POST], "owner_id": "123456789012345678"}
-    blocked = SimpleNamespace(is_blocked=lambda user_id, _message_id=None: True)
+    blocked = UserBlockList("123456789012345678")
 
     label = forum_post_label(post, CHANNELS[FORUM], blocked)
 
@@ -403,9 +405,7 @@ def test_an_opted_out_authors_post_title_is_hidden():
 async def test_the_runtime_hides_an_opted_out_authors_post_title():
     engine = FakeEngine()
     runtime = make_runtime([forum_row()], engine=engine)
-    runtime.blocked_users = SimpleNamespace(
-        is_blocked=lambda user_id, _message_id=None: str(user_id) == "42"
-    )
+    runtime.blocked_users = UserBlockList("42")
     CHANNELS[POST]["owner_id"] = "42"
     try:
         await runtime.process(wake_batch(POST))
@@ -653,7 +653,7 @@ def test_a_thread_label_carries_title_and_channel():
 
 def test_an_opted_out_authors_thread_title_is_hidden():
     thread = {**CHANNELS[TEXT_THREAD], "owner_id": "123456789012345678"}
-    blocked = SimpleNamespace(is_blocked=lambda user_id, _message_id=None: True)
+    blocked = UserBlockList("123456789012345678")
 
     label = thread_label(thread, CHANNELS[TEXT], blocked)
 
@@ -664,9 +664,7 @@ def test_an_opted_out_authors_thread_title_is_hidden():
 async def test_the_runtime_hides_an_opted_out_authors_thread_title():
     engine = FakeEngine()
     runtime = make_runtime([text_row()], engine=engine)
-    runtime.blocked_users = SimpleNamespace(
-        is_blocked=lambda user_id, _message_id=None: str(user_id) == "42"
-    )
+    runtime.blocked_users = UserBlockList("42")
     CHANNELS[TEXT_THREAD]["owner_id"] = "42"
     try:
         await runtime.process(wake_batch(TEXT_THREAD))
@@ -679,9 +677,7 @@ async def test_the_runtime_hides_an_opted_out_authors_thread_title():
 async def test_a_thread_with_its_own_enabled_row_also_hides_an_opted_out_title():
     engine = FakeEngine()
     runtime = make_runtime([text_row(TEXT_THREAD)], engine=engine)
-    runtime.blocked_users = SimpleNamespace(
-        is_blocked=lambda user_id, _message_id=None: str(user_id) == "42"
-    )
+    runtime.blocked_users = UserBlockList("42")
     CHANNELS[TEXT_THREAD]["owner_id"] = "42"
     try:
         await runtime.process(wake_batch(TEXT_THREAD))

@@ -14,6 +14,7 @@ import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
+from proactive_agent.message_privacy import LedgeredText
 from proactive_agent.transcript import (
     render_transcript_line,
     speaker_tags,
@@ -64,12 +65,30 @@ class ChannelEnvironment:
 
     def render(self, messages: list[ChannelMessage | BlockedMessage]) -> str:
         """Transcript lines with speaker tags stable across the whole wake."""
-        return (
-            "\n".join(
-                render_transcript_line(m.to_record(), self._tags) for m in messages
-            )
-            or "(no messages)"
+        return self.render_ledgered(messages).text
+
+    def render_ledgered(
+        self, messages: list[ChannelMessage | BlockedMessage]
+    ) -> LedgeredText:
+        """The transcript and its ledger: one segment per message, carrying
+        that message's privacy facts (none for a blocked line)."""
+        if not messages:
+            return LedgeredText.plain("(no messages)")
+        return LedgeredText.from_parts(
+            [
+                (
+                    render_transcript_line(message.to_record(), self._tags),
+                    _privacy_facts(message),
+                )
+                for message in messages
+            ]
         )
+
+
+def _privacy_facts(message: ChannelMessage | BlockedMessage) -> tuple:
+    if isinstance(message, BlockedMessage):
+        return ()
+    return (message.privacy_facts(),)
 
 
 @dataclass

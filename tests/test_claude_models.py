@@ -18,6 +18,7 @@ from claude_fakes import (
     thinking_blocks,
     tool_reply,
 )
+from purge_fakes import UserBlockList
 from pydantic import BaseModel
 from pydantic_ai import Agent
 from pydantic_ai.messages import (
@@ -449,9 +450,7 @@ def test_blanking_an_opted_out_member_drops_thinking_after_the_edit() -> None:
         image_capabilities=None,
         media_reader=None,
         author_handler=None,
-        blocked_users=SimpleNamespace(
-            is_blocked=lambda user_id, message_id=None: user_id == "999123456789012345"
-        ),
+        blocked_users=UserBlockList("999123456789012345"),
     )
 
     guild._scrub_runner_history()

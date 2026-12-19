@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, RunContext, ToolReturn
 from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
@@ -44,6 +44,7 @@ from proactive_agent.environment import (
     WakeActions,
 )
 from proactive_agent.errors import exception_trace
+from proactive_agent.message_privacy import LedgeredText
 from proactive_agent.types import ProposedReaction, ProposedResponse
 from proactive_agent.usage_meter import UsageMeter, current_meter, metered, request_dict
 
@@ -198,7 +199,9 @@ class AgentDeps:
     request_mode: Callable[[str, str, int], str | Awaitable[str]] | None = None
     # Drains the channel's notification queue mid-run (rendered text, marks
     # the covered messages consumed); None means nothing queues mid-run.
-    drain_notifications: Callable[[], str | Awaitable[str]] | None = None
+    drain_notifications: (
+        Callable[[], str | LedgeredText | Awaitable[str | LedgeredText]] | None
+    ) = None
     # Opens one of the guild's recipes by name (#267): the recipe whole, or
     # a refusal for one that is unknown or switched off. None means there
     # are no recipes here (replay evals).
@@ -303,6 +306,11 @@ OPERATING_POLICY_BRIEF = (_PROMPTS / "operating_policy_brief.md").read_text(
 )
 
 
+def _ledgered_return(transcript: LedgeredText) -> ToolReturn:
+    """The text for the model, with its ledger kept beside it in history."""
+    return ToolReturn(return_value=transcript.text, metadata=transcript.metadata())
+
+
 def tool_errors_returned(tool_function):
     """Turn a tool crash into feedback the agent can act on.
 
@@ -379,7 +387,7 @@ def build_kimi_agent(
     @tool_errors_returned
     async def lookup_message(
         ctx: RunContext[AgentDeps], channel_id: str, message_id: str
-    ) -> str:
+    ) -> str | ToolReturn:
         """Fetch one channel message verbatim by its message id."""
         if error := await disabled_channel_error(ctx.deps, channel_id):
             return error
@@ -389,7 +397,7 @@ def build_kimi_agent(
         message = env.lookup(message_id)
         if message is None:
             return f"No message with id {message_id} is visible."
-        return env.render([message])
+        return _ledgered_return(env.render_ledgered([message]))
 
     @agent.tool
     @tool_errors_returned
@@ -398,7 +406,7 @@ def build_kimi_agent(
         channel_id: str,
         limit: int = 20,
         before_message_id: str | None = None,
-    ) -> str:
+    ) -> str | ToolReturn:
         """Pull the last `limit` channel messages, optionally before a given
         message id."""
         if error := await disabled_channel_error(ctx.deps, channel_id):
@@ -406,7 +414,9 @@ def build_kimi_agent(
         if not ctx.deps.budget.try_spend():
             return BUDGET_EXHAUSTED
         env = await ctx.deps.channel_env(channel_id)
-        return env.render(env.history(limit, before_id=before_message_id))
+        return _ledgered_return(
+            env.render_ledgered(env.history(limit, before_id=before_message_id))
+        )
 
     @agent.tool
     @tool_errors_returned
@@ -415,7 +425,7 @@ def build_kimi_agent(
         channel_id: str,
         around_message_id: str,
         radius: int = 40,
-    ) -> str:
+    ) -> str | ToolReturn:
         """Have the fast watcher model skim the messages around an id,
         returning a summary with verbatim snippets and message/user ids."""
         if error := await disabled_channel_error(ctx.deps, channel_id):
@@ -426,7 +436,14 @@ def build_kimi_agent(
         messages = env.slice_around(around_message_id, radius=radius)
         if not messages:
             return f"No message with id {around_message_id} is visible."
-        return await ctx.deps.skim_transcript(env.render(messages))
+        transcript = env.render_ledgered(messages)
+        summary = await ctx.deps.skim_transcript(transcript.text)
+        # The summary cannot be split by message: it stands or falls with
+        # every message the skim read.
+        sources = tuple(
+            facts for segment in transcript.segments for facts in segment.messages
+        )
+        return _ledgered_return(LedgeredText.from_parts([(summary, sources)]))
 
     @agent.tool
     @tool_errors_returned
@@ -563,14 +580,17 @@ def build_kimi_agent(
 
     @agent.tool
     @tool_errors_returned
-    async def read_notifications(ctx: RunContext[AgentDeps]) -> str:
+    async def read_notifications(ctx: RunContext[AgentDeps]) -> str | ToolReturn:
         """Read notifications that queued while you've been working: new
         mentions verbatim, other new messages as grouped summaries. Free —
         never spends your tool budget. Check before you finish a wake."""
         if ctx.deps.drain_notifications is None:
             return "No new notifications."
         result = ctx.deps.drain_notifications()
-        return await result if isawaitable(result) else result
+        notifications = await result if isawaitable(result) else result
+        if isinstance(notifications, LedgeredText):
+            return _ledgered_return(notifications)
+        return notifications
 
     @agent.tool
     @tool_errors_returned
@@ -832,6 +852,27 @@ def without_system_prompts(messages: list[ModelMessage]) -> list[ModelMessage]:
             message = replace(message, parts=parts)
         kept.append(message)
     return kept
+
+
+def with_brief_ledger(
+    messages: list[ModelMessage], brief: LedgeredText
+) -> list[ModelMessage]:
+    """The messages with the brief's ledger on the request that carries it
+    (a user-prompt part has no metadata of its own)."""
+    for position, message in enumerate(messages):
+        if not isinstance(message, ModelRequest):
+            continue
+        for index, part in enumerate(message.parts):
+            if isinstance(part, UserPromptPart) and part.content == brief.text:
+                ledgered = replace(
+                    message,
+                    metadata={
+                        **(message.metadata or {}),
+                        **brief.request_metadata(index),
+                    },
+                )
+                return [*messages[:position], ledgered, *messages[position + 1 :]]
+    return messages
 
 
 def without_stored_instructions(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -1325,11 +1366,14 @@ class KimiAgentRunner:
     last_tool_calls: dict[str, int] = field(default_factory=dict)
 
     async def wake(
-        self, brief: str | Callable[[list[ModelMessage]], str], deps: AgentDeps
+        self,
+        brief: str | LedgeredText | Callable[[list[ModelMessage]], str | LedgeredText],
+        deps: AgentDeps,
     ) -> tuple[str, dict]:
         """One wake. ``brief`` may be a function of the history it is sent
         with, after any compaction: the head of the brief goes whole only to
-        a history that no longer holds it (#278)."""
+        a history that no longer holds it (#278). A ledgered brief's ledger
+        is stored on the request that carries it."""
         usage = dict(ZERO_USAGE)
         self.last_tool_calls = {}
         model = getattr(self.agent, "model", None)
@@ -1345,7 +1389,7 @@ class KimiAgentRunner:
 
     async def _wake(
         self,
-        brief: str | Callable[[list[ModelMessage]], str],
+        brief: str | LedgeredText | Callable[[list[ModelMessage]], str | LedgeredText],
         deps: AgentDeps,
         usage: dict,
         model,
@@ -1365,6 +1409,9 @@ class KimiAgentRunner:
                 await self.on_compacted(compacted)
         if callable(brief):
             brief = brief(self.history)
+        ledgered_brief = brief if isinstance(brief, LedgeredText) else None
+        if ledgered_brief is not None:
+            brief = ledgered_brief.text
         # The model is sent its own Claude thinking only; the stored history
         # keeps every block, so a model the agent moves back to finds its own.
         sent = without_system_prompts(
@@ -1383,10 +1430,10 @@ class KimiAgentRunner:
             for spent in meter.usage_by_model().values():
                 add_usage(usage, spent)
             raise
-        self.history = [
-            *self.history,
-            *without_stored_instructions(result.new_messages()),
-        ]
+        new_messages = without_stored_instructions(result.new_messages())
+        if ledgered_brief is not None:
+            new_messages = with_brief_ledger(new_messages, ledgered_brief)
+        self.history = [*self.history, *new_messages]
         add_usage(usage, usage_dict(result.usage, result.new_messages()))
         self.last_tool_calls = tool_call_counts(
             result.new_messages(), registered_tool_names(self.agent)
