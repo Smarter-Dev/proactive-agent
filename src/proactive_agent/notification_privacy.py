@@ -127,7 +127,9 @@ class _NotificationChecker:
         the message; it is shown only while Discord shows it may be."""
         if not self._restricted or envelope.channel_name in ("", envelope.channel_id):
             return True
-        return await self.channel_names.id_shown(envelope.channel_id)
+        return await self.channel_names.name_shown(
+            envelope.channel_id, envelope.channel_name
+        )
 
     async def _addressed(self, envelope: NotificationEnvelope) -> LedgeredText | None:
         """The bot's verbatim body, kept when Discord shows the message and

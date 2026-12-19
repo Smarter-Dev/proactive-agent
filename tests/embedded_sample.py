@@ -1,14 +1,22 @@
 """The embedded bot's saved guild history, as the worker tests read it.
 
 The files in fixtures/embedded_bot are copied unchanged from smarter-dev
-(selective-bot-privacy, commit e0d7e223, tests/bot/fixtures). The embedded
-bot wrote them in one real wake (AgentConsumer + KimiAgentRunner, then
-ProactiveHistoryStore.write_guild) under its guild history key; regenerate
-them there with ``uv run --all-groups python -m
-tests.bot.selective_history_fixture``. Three versions of one history: with
-the bot's ledgers, with every ledger removed, and with every ledger one
-segment short of its text. The facts file lists each message and whether it
-may be shown while kai allows only messages addressed to the bot.
+(selective-bot-privacy, tests/bot/fixtures): the four mixed files from
+commit e0d7e223, unchanged since, and the six variants with their facts
+from commit 1146aadd. The embedded bot wrote the mixed files in one real
+wake (AgentConsumer + KimiAgentRunner, then ProactiveHistoryStore.write_guild)
+under its guild history key; regenerate them there with ``uv run
+--all-groups python -m tests.bot.selective_history_fixture``. Three versions
+of one history: with the bot's ledgers, with every ledger removed, and with
+every ledger one segment short of its text. The facts file lists each
+message and whether it may be shown while kai allows only messages addressed
+to the bot.
+
+The variants (``tests.bot.notification_format_variants`` there) change only
+the notification headers of one mixed file: formats older bots wrote, a
+thread label holding brackets, and a thread whose title ola wrote.
+VARIANT_FACTS says, for each, the file it was made from and what must never
+be read from it.
 """
 
 from __future__ import annotations
@@ -24,6 +32,9 @@ from proactive_agent.keys import legacy_history_key
 SAMPLE_DIRECTORY = Path(__file__).parent / "fixtures" / "embedded_bot"
 FACTS = json.loads(
     (SAMPLE_DIRECTORY / "embedded_guild_history_mixed_facts.json").read_text()
+)
+VARIANT_FACTS = json.loads(
+    (SAMPLE_DIRECTORY / "embedded_guild_history_variants_facts.json").read_text()
 )
 VERSIONS = {
     "with-ledgers": "embedded_guild_history_mixed.json",

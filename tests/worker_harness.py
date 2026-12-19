@@ -99,9 +99,18 @@ class Guild:
         return await Worker.start(self)
 
 
+def first_tool_call(read_channel: bool, list_channels: bool) -> ToolCallPart | None:
+    if read_channel:
+        return ToolCallPart("channel_history", {"channel_id": CHANNEL}, "c1")
+    if list_channels:
+        return ToolCallPart("list_channels", {}, "c1")
+    return None
+
+
 class Worker:
     """A GuildRuntime with a real engine whose model records its input; on
-    its first call of a wake it reads the channel when asked to."""
+    its first call of a wake it reads the channel, or lists its channels,
+    when asked to."""
 
     def __init__(self, guild: Guild, runtime, writer, discord):
         self.guild = guild
@@ -109,7 +118,7 @@ class Worker:
         self.writer = writer
         self.discord = discord
         self.model_calls: list[list[ModelMessage]] = []
-        self.read_channel = False
+        self.first_tool_call: ToolCallPart | None = None
 
     @classmethod
     async def start(cls, guild: Guild) -> Worker:
@@ -148,17 +157,17 @@ class Worker:
         self.model_calls.append(list(messages))
         current = messages[-1]
         answered = any(isinstance(part, ToolReturnPart) for part in current.parts)
-        if self.read_channel and not answered:
-            return ModelResponse(
-                parts=[ToolCallPart("channel_history", {"channel_id": CHANNEL}, "c1")]
-            )
+        if self.first_tool_call is not None and not answered:
+            return ModelResponse(parts=[self.first_tool_call])
         return ModelResponse(parts=[TextPart("stayed quiet")])
 
-    async def wake(self, *envelopes, read_channel: bool = False) -> str:
+    async def wake(
+        self, *envelopes, read_channel: bool = False, list_channels: bool = False
+    ) -> str:
         """One wake on these notifications, saved to Redis and Postgres;
         everything the model was sent in it, as stored JSON."""
         self.model_calls = []
-        self.read_channel = read_channel
+        self.first_tool_call = first_tool_call(read_channel, list_channels)
         waking = [
             StreamNotification(stream_id=f"{index}-0", envelope=item)
             for index, item in enumerate(envelopes, 1)

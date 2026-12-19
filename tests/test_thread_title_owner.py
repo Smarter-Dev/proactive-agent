@@ -12,6 +12,8 @@ reload, while kai's permitted messages stay.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from embedded_sample import (
     KAI,
@@ -186,6 +188,99 @@ async def test_a_queued_title_leaves_the_workers_own_saved_brief(switch):
         assert_kai_kept_and_title_gone(
             text, kai_selective=restricts_kai_to_addressed(after)
         )
+
+
+WATCH_HEADING = f"WATCH INSTRUCTIONS FOR #{FORUM_POST_TITLE} (channel_id={CHANNEL}):"
+LISTED_TITLE = f"- channel #{FORUM_POST_TITLE} (channel_id={CHANNEL})"
+WORKER_HEADER = f"[#{FORUM_POST_TITLE}, channel_id={CHANNEL}]"
+
+
+def list_channels_results(model_input: str) -> list[str]:
+    return [
+        part["content"]
+        for message in json.loads(model_input)
+        for part in message["parts"]
+        if part.get("tool_name") == "list_channels"
+        and part.get("part_kind") == "tool-return"
+    ]
+
+
+async def whole_turns_saved_then_switched(
+    guild: Guild, before: dict, after: dict
+) -> tuple[str, list[str], list[str]]:
+    """saved_then_switched, the model listing its channels in every wake."""
+    await guild.set_list(**before)
+    worker = await guild.worker()
+    first = await worker.wake(kais_queued("mention"), list_channels=True)
+    await guild.set_list(**after)
+    same_worker = await worker.wake(kais_queued("mention"), list_channels=True)
+    stored_after_switch = stored_history(guild)
+    await worker.stop()
+    reloaded = await guild.worker()
+    after_reload = await reloaded.wake(kais_queued("mention"), list_channels=True)
+    await reloaded.stop()
+    return (
+        first,
+        [same_worker, after_reload],
+        [stored_after_switch, stored_history(guild)],
+    )
+
+
+@pytest.mark.parametrize("switch", SWITCHES, ids=SWITCHES)
+@pytest.mark.parametrize("sample_file", VERSIONS.values(), ids=VERSIONS)
+async def test_a_whole_saved_turn_loses_the_title_once_its_owner_limits_access(
+    sample_file, switch
+):
+    """The bot's saved brief names nia's post in its watch-instructions
+    heading and in kai's notifications' headers. The worker then saves a
+    whole turn while nia allows everything: its channel list, kai's queued
+    mention under the post's title, and a list_channels result naming the
+    post. Nia then changes their choice: no copy of the title may reach the
+    model, the next save or a fresh reload, and kai's permitted lines stay."""
+    before, after = SWITCHES[switch]
+    guild = nias_post_guild()
+    saved_by_the_bot = saved_in_nias_post(sample_file, "brief")
+    assert contains(saved_by_the_bot, WATCH_HEADING)
+    await guild.redis.set(legacy_history_key(GUILD), saved_by_the_bot)
+
+    first, model_inputs, stored = await whole_turns_saved_then_switched(
+        guild, before, after
+    )
+
+    for named in (LISTED_TITLE, WORKER_HEADER):
+        assert contains(first, named), named
+    assert any(FORUM_POST_TITLE in text for text in list_channels_results(first))
+    for model_input in model_inputs:
+        assert list_channels_results(model_input)
+    for text in (*model_inputs, *stored):
+        assert_kai_kept_and_title_gone(
+            text, kai_selective=restricts_kai_to_addressed(after)
+        )
+
+
+async def test_a_saved_title_whose_owner_discord_does_not_give_leaves_under_a_rule():
+    """Discord gives no owner for the post: once any member has a rule, its
+    saved title cannot be shown to be its owner's to share."""
+    post_without_owner = {
+        key: value for key, value in NIAS_POST.items() if key != "owner_id"
+    }
+    guild = Guild(
+        discord_records(),
+        channel=post_without_owner,
+        listed_channels=[FORUM_CHANNEL],
+    )
+    await guild.redis.set(
+        legacy_history_key(GUILD),
+        saved_in_nias_post(VERSIONS["with-ledgers"], "brief"),
+    )
+
+    first, model_inputs, stored = await whole_turns_saved_then_switched(
+        guild, NOBODY_RESTRICTED, KAI_SELECTIVE
+    )
+
+    assert contains(first, WORKER_HEADER)
+    for text in (*model_inputs, *stored):
+        assert_kai_kept_and_title_gone(text, kai_selective=True)
 
 
 @pytest.mark.parametrize("placement", PLACEMENTS)

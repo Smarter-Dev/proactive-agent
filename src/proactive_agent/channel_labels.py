@@ -11,11 +11,12 @@ nia allowed everything still holds her title after she opts out or allows
 only messages addressed to the bot.
 
 So, while any member has a rule, each channel name in such a line is shown
-only when Discord shows now that it may be: a channel that is not a thread
-(its name is the admins'), or a thread whose owner's rules do not hide its
-title (title_hidden). Any other name (a hidden title, a thread with no
-owner, a channel Discord could not be asked about, one past this wake's
-lookups) is replaced by the channel's id. A notification header that names
+only when Discord shows now that it may be: it is the channel's current
+name, and the channel is not a thread (its name is the admins'), or is a
+thread whose owner's rules do not hide its title (title_hidden). Any other
+name (an old name, a hidden title, a thread with no owner, a channel
+Discord could not be asked about, one past this wake's lookups) is
+replaced by the channel's id. A notification header that names
 its channel only by name keeps it when the name is one of the guild's
 listed channels (threads are never listed), and gets
 UNCHECKED_CHANNEL_NAME otherwise.
@@ -44,9 +45,16 @@ UNCHECKED_CHANNEL_NAME = "a channel whose name could not be checked"
 CHANNEL_NAMING_TOOLS = frozenset(
     {"read_notifications", "list_channels", "channel_details"}
 )
+_CHANNEL_ID_GROUP = r"(?P<id>[0-9]{15,22})"
+# A post's label in the channel list (runtime.thread_label,
+# runtime.forum_post_label): its title, then where it is. Channel and forum
+# names hold no spaces, so the last such suffix is the label's own.
+_POST_PLACE = r" \((?:thread in #|post in forum #)[^\n]*\)"
 # Lines that name a channel and give its id, the name in group ``name``:
-# a watch-instructions heading, the channel list's lines (brief.py), and
-# channel_details' first line.
+# a watch-instructions heading, the channel list's lines (brief.py),
+# channel_details' first line, and list_channels' lines without a channel
+# list (agent.render_channel_list). A post's line gives its title alone
+# when the label says where the post is, and the whole label otherwise.
 _NAMED_WITH_ID = (
     re.compile(
         r"^WATCH INSTRUCTIONS FOR #(?P<name>.*) \(channel_id=(?P<id>[0-9]{15,22})\):$"
@@ -54,16 +62,24 @@ _NAMED_WITH_ID = (
     re.compile(
         r"^- (?:new )?channel #(?P<name>.*) \(channel_id=(?P<id>[0-9]{15,22})\)$"
     ),
+    re.compile(
+        rf"^- (?:new )?post: (?P<name>.*){_POST_PLACE} \(channel_id={_CHANNEL_ID_GROUP}\)$"
+    ),
     re.compile(r"^- (?:new )?post: (?P<name>.*) \(channel_id=(?P<id>[0-9]{15,22})\)$"),
     re.compile(
         r"^- (?:new )?forum #(?P<name>.*), whose posts are each a channel of "
         r"yours, sharing these watch instructions \(channel_id=(?P<id>[0-9]{15,22})\)$"
     ),
     re.compile(
+        rf"^- switched off: the post (?P<name>.*){_POST_PLACE}; you no longer watch "
+        rf"it.* \(channel_id={_CHANNEL_ID_GROUP}\)$"
+    ),
+    re.compile(
         r"^- switched off: the (?:channel #|forum #|post )(?P<name>.*?); you no "
         r"longer watch it.* \(channel_id=(?P<id>[0-9]{15,22})\)$"
     ),
     re.compile(r"^#(?P<name>.*) \(channel_id (?P<id>[0-9]{15,22})\): "),
+    re.compile(r"^- (?P<id>[0-9]{15,22}) — #(?P<name>.*)$"),
 )
 # The worker's notification label: ``name, channel_id=…``.
 _WORKER_LABEL = re.compile(r"^(?P<name>.*), channel_id=(?P<id>[0-9]{15,22})$")
@@ -73,12 +89,14 @@ _CHANNEL_ID = re.compile(r"^[0-9]{15,22}$")
 def title_hidden(thread: dict, blocked_users) -> bool:
     """Whether a thread's title is withheld: it is its author's words, never
     addressed to the bot, so a member who opted out or allows only
-    addressed messages has it hidden."""
+    addressed messages has it hidden. While any member has a rule, a thread
+    whose owner Discord does not give has it hidden too: nobody can be
+    shown to allow it."""
+    if blocked_users is None or not blocked_users.has_restrictions:
+        return False
     owner_id = thread.get("owner_id")
-    return (
-        owner_id is not None
-        and blocked_users is not None
-        and blocked_users.hides_message(owner_id, thread.get("id"), addressed=False)
+    return owner_id is None or blocked_users.hides_message(
+        owner_id, thread.get("id"), addressed=False
     )
 
 
@@ -130,16 +148,17 @@ def _label(
 
 @dataclass(frozen=True)
 class ShownChannels:
-    """Channels whose names may be shown: by id, and, for a header that
-    gives no id, by name."""
+    """Channel names that may be shown: with their channel's id, and, for a
+    header that gives no id, alone."""
 
-    ids: frozenset[str] = frozenset()
+    names_with_ids: frozenset[tuple[str, str]] = frozenset()
     names: frozenset[str] = frozenset()
 
     def replacement(self, label: ChannelLabel) -> str | None:
         """What the label's name becomes; None when it is shown."""
         if label.channel_id is not None:
-            return None if label.channel_id in self.ids else label.channel_id
+            shown = (label.channel_id, label.name) in self.names_with_ids
+            return None if shown else label.channel_id
         return None if label.name in self.names else UNCHECKED_CHANNEL_NAME
 
 
@@ -240,40 +259,44 @@ class ChannelNameCheck:
         self._blocked_users = blocked_users
         self._guild_id = guild_id
         self._lookups_left = max_lookups
-        self._shown_by_id = {
-            channel_id: self._name_shown(channel)
+        self._shown_name_by_id = {
+            channel_id: self._shown_name(channel)
             for channel_id, channel in (known_channels or {}).items()
         }
         self._listed_names: frozenset[str] | None = None
 
     async def shown(self, labels: list[ChannelLabel]) -> ShownChannels:
-        ids = set()
+        names_with_ids = set()
         names = set()
         for label in labels:
             if label.channel_id is not None:
-                if await self.id_shown(label.channel_id):
-                    ids.add(label.channel_id)
+                if await self.name_shown(label.channel_id, label.name):
+                    names_with_ids.add((label.channel_id, label.name))
             elif await self.name_listed(label.name):
                 names.add(label.name)
-        return ShownChannels(frozenset(ids), frozenset(names))
+        return ShownChannels(frozenset(names_with_ids), frozenset(names))
 
-    async def id_shown(self, channel_id: str) -> bool:
-        """Whether the channel's name may be shown; False when Discord could
+    async def name_shown(self, channel_id: str, name: str) -> bool:
+        """Whether ``name`` may be shown for the channel: it is the channel's
+        current name, and that name may be shown. False when Discord could
         not be asked or this wake's lookups are spent."""
-        if channel_id in self._shown_by_id:
-            return self._shown_by_id[channel_id]
+        return name == await self._current_shown_name(channel_id)
+
+    async def _current_shown_name(self, channel_id: str) -> str | None:
+        if channel_id in self._shown_name_by_id:
+            return self._shown_name_by_id[channel_id]
         if self._lookups_left < 1:
-            return False
+            return None
         self._lookups_left -= 1
         try:
             channel = await self._discord.channel(channel_id)
         except DiscordRESTError as error:
             logger.warning("channel name check failed status=%s", error.status_code)
-            shown = False
+            shown_name = None
         else:
-            shown = self._name_shown(channel)
-        self._shown_by_id[channel_id] = shown
-        return shown
+            shown_name = self._shown_name(channel)
+        self._shown_name_by_id[channel_id] = shown_name
+        return shown_name
 
     async def name_listed(self, name: str) -> bool:
         """Whether the name is one of the guild's listed channels' (never a
@@ -298,14 +321,14 @@ class ChannelNameCheck:
             and channel.get("type") not in THREAD_CHANNEL_TYPES
         )
 
-    def _name_shown(self, channel: dict) -> bool:
-        if str(channel.get("guild_id")) != self._guild_id:
-            return False
+    def _shown_name(self, channel: dict) -> str | None:
+        """The channel's current name when it may be shown; None otherwise."""
+        name = channel.get("name")
+        if not isinstance(name, str) or str(channel.get("guild_id")) != self._guild_id:
+            return None
         if channel.get("type") not in THREAD_CHANNEL_TYPES:
-            return True
-        return channel.get("owner_id") is not None and not title_hidden(
-            channel, self._blocked_users
-        )
+            return name
+        return None if title_hidden(channel, self._blocked_users) else name
 
 
 async def withhold_unshown_channel_names(

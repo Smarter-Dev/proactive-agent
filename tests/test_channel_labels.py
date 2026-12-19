@@ -87,6 +87,20 @@ NAMING_LINES = {
         f"#{TITLE} (channel_id {CHANNEL}): a post in #help",
         f"#{CHANNEL} (channel_id {CHANNEL}): a post in #help",
     ),
+    "forum post with its forum": (
+        f"- post: {TITLE} (post in forum #help; tags: async) (channel_id={CHANNEL})",
+        f"- post: {CHANNEL} (post in forum #help; tags: async) (channel_id={CHANNEL})",
+    ),
+    "switched-off thread with its channel": (
+        f"- switched off: the post {TITLE} (thread in #general); you no longer "
+        f"watch it or act there (channel_id={CHANNEL})",
+        f"- switched off: the post {CHANNEL} (thread in #general); you no longer "
+        f"watch it or act there (channel_id={CHANNEL})",
+    ),
+    "list_channels without a channel list": (
+        f"- {CHANNEL} — #{TITLE}",
+        f"- {CHANNEL} — #{CHANNEL}",
+    ),
 }
 
 
@@ -219,6 +233,18 @@ async def test_a_text_channels_name_stays():
     after = await withheld(history, discord, user_ids=[NIA])
 
     assert after == history
+
+
+@pytest.mark.parametrize("line, hidden", NAMING_LINES.values(), ids=NAMING_LINES)
+async def test_a_saved_name_the_channel_no_longer_has_becomes_the_id(line, hidden):
+    """The saved text names the channel ``Help [Python]``; Discord says it
+    is the text channel ``general``. The old name is no admin's word now,
+    and may have been a member's title."""
+    discord = ChannelsDiscord({CHANNEL: GENERAL})
+
+    after = await withheld(brief(line), discord, directed_only_user_ids=[KAI])
+
+    assert content(after) == hidden
 
 
 @pytest.mark.parametrize(
