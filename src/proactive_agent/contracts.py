@@ -6,7 +6,14 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+)
 
 NotificationKind = Literal[
     "mention",
@@ -60,10 +67,23 @@ class NotificationEnvelope(BaseModel):
     created_at: datetime
     body: str
     message_ids: tuple[str, ...]
+    # Every message a watcher or mid-run summary was written from
+    # (smarter-dev #2); ``message_ids`` is only the relevant subset. Empty
+    # from a bot that predates it: such a summary cannot be verified.
+    source_message_ids: tuple[
+        Annotated[str, StringConstraints(pattern=r"^[0-9]{1,20}$")], ...
+    ] = Field((), max_length=1000)
     wakes: bool
     passive: bool
     watcher_usage: dict[str, TokenUsage]
     trace_id: UUID
+
+    @field_validator("source_message_ids")
+    @classmethod
+    def _sources_are_unique(cls, sources: tuple[str, ...]) -> tuple[str, ...]:
+        if len(set(sources)) != len(sources):
+            raise ValueError("source_message_ids must not repeat an id")
+        return sources
 
 
 class ControlCommand(BaseModel):
@@ -136,3 +156,11 @@ class BlockedUsersList(BaseModel):
     # People who opted back in to the AI assistant (smarter-dev #92): their
     # messages written before the time stay hidden. Absent from older servers.
     read_from: dict[Snowflake, AwareDatetime] = Field(default_factory=dict)
+    # ``visibility_version=2`` (smarter-dev #2): members whose messages reach
+    # the model only when addressed to the bot (a real mention of its id or a
+    # direct reply to it). Absent from older servers, which then report those
+    # members in ``user_ids`` instead.
+    directed_only_user_ids: list[Snowflake] = Field(default_factory=list)
+    # Members who switched from addressed-only back to all messages: their
+    # ordinary messages written before the time stay hidden.
+    all_from: dict[Snowflake, AwareDatetime] = Field(default_factory=dict)

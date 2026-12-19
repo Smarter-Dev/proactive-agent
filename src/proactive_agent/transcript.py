@@ -8,6 +8,10 @@ from __future__ import annotations
 
 # The whole model-visible form of a message from a blocked user.
 BLOCKED_LINE = "[BLOCKED BY USER]"
+# The stamp the embedded bot led its transcript lines and notification
+# headers with: ISO 8601 in UTC, ``Z`` or an offset, seconds' fractions
+# optional (``2026-12-18T10:01:00Z``).
+ISO_STAMP = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})"
 
 
 def speaker_tags(records: list[dict]) -> dict[str, str]:

@@ -38,6 +38,7 @@ from proactive_agent.history import (
 )
 from proactive_agent.keys import history_key
 from proactive_agent.optout_gate import (
+    LEGACY_REMAINDER_WITHHELD,
     blank_blocked_lines,
     names_blocked_user,
     scrub_blocked_ids,
@@ -54,6 +55,9 @@ from proactive_agent.runtime import render_memory_block
 from proactive_agent.transcript import BLOCKED_LINE
 
 BYSTANDER_LINE = f"[id=2] B·{BYSTANDER_NAME} (uid={BYSTANDER}): ship Rust 1.95"
+# A blocked author's line in a read saved without a ledger, and what follows
+# it: any later line may be part of the blocked message's text.
+BLOCKED_AND_THE_REST = [BLOCKED_LINE, LEGACY_REMAINDER_WITHHELD]
 TARGET_TEXT = "my cat Miso is sick"
 
 
@@ -263,7 +267,7 @@ async def test_saved_history_drops_a_blocked_authors_line(redis_client):
         assert TARGET not in text
         assert TARGET_TEXT not in text
         lines = tool_return_content(stored).split("\n")
-        assert lines == [BLOCKED_LINE, BYSTANDER_LINE]
+        assert lines == BLOCKED_AND_THE_REST
 
 
 async def test_saved_history_keeps_an_unblocked_authors_line(redis_client):
@@ -276,12 +280,13 @@ async def test_saved_history_keeps_an_unblocked_authors_line(redis_client):
         assert TARGET in stored_leaves(stored)
 
 
-async def test_history_scrub_drops_continuations_and_keeps_the_input(redis_client):
+async def test_history_scrub_withholds_from_the_blocked_line_on(redis_client):
     api = GateAPI()
     blocked = await blocked_list(redis_client, api, [TARGET])
     content = (
+        f"{BYSTANDER_LINE} cc <@{TARGET}>\n"
         f"[id=1] A·{TARGET_NAME} (uid={TARGET}): first line\nsecond line\n"
-        f"{BYSTANDER_LINE} cc <@{TARGET}>"
+        f"[id=3] B·{BYSTANDER_NAME} (uid={BYSTANDER}): {TARGET_TEXT}"
     )
     history = dump(
         [ModelRequest(parts=[ToolReturnPart("channel_history", content, "c1")])]
@@ -291,8 +296,8 @@ async def test_history_scrub_drops_continuations_and_keeps_the_input(redis_clien
     scrubbed = scrub_history(history, blocked)
 
     assert tool_return_content(scrubbed).split("\n") == [
-        BLOCKED_LINE,
         f"{BYSTANDER_LINE} cc @[blocked user]",
+        *BLOCKED_AND_THE_REST,
     ]
     assert json.dumps(history) == original
     assert blank_blocked_lines(content, None) == content
@@ -346,7 +351,7 @@ async def test_history_loaded_before_opt_out_is_blanked_for_the_model(redis_clie
     await runtime.process(batch())
 
     seen = json.loads(runtime.engine.seen_histories[0])
-    assert tool_return_content(seen).split("\n") == [BLOCKED_LINE, BYSTANDER_LINE]
+    assert tool_return_content(seen).split("\n") == BLOCKED_AND_THE_REST
     assert TARGET not in stored_leaves(seen)
     # The read path never rewrote the stored bytes.
     assert stored_during_wake == [stored_raw]
@@ -357,10 +362,7 @@ async def test_runner_history_kept_across_wakes_loses_a_new_opt_out(redis_client
     first, second = await model_input_over_two_wakes(redis_client, [TARGET])
 
     assert tool_return_content(first).split("\n")[0].endswith(TARGET_TEXT)
-    assert tool_return_content(second).split("\n") == [
-        BLOCKED_LINE,
-        BYSTANDER_LINE,
-    ]
+    assert tool_return_content(second).split("\n") == BLOCKED_AND_THE_REST
     assert TARGET not in stored_leaves(second)
 
 

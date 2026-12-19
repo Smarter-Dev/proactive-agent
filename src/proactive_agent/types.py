@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol
 
+from proactive_agent.message_privacy import MessageFacts
+
 
 @dataclass(frozen=True)
 class ChannelMessage:
@@ -35,6 +37,11 @@ class ChannelMessage:
     # Guild role names of the author, when the runtime knows them (live
     # gateway messages); fixtures and injected messages leave this empty.
     roles: tuple[str, ...] = ()
+    # From Discord's metadata (message_privacy.addressed_to_bot): a real
+    # mention of the bot's own id or a direct reply to a message it wrote.
+    addressed_to_bot: bool = False
+    # When the author last edited it; None for a message never edited.
+    edited_at: datetime | None = None
 
     @classmethod
     def from_record(cls, record: dict) -> ChannelMessage:
@@ -54,6 +61,19 @@ class ChannelMessage:
             message_type=record["message_type"],
             reaction_counts=dict(record["reaction_counts"]),
             roles=tuple(record.get("roles", ())),
+            addressed_to_bot=bool(record.get("addressed_to_bot", False)),
+            edited_at=(
+                datetime.fromisoformat(record["edited_at"])
+                if record.get("edited_at")
+                else None
+            ),
+        )
+
+    def privacy_facts(self) -> MessageFacts:
+        return MessageFacts(
+            message_id=self.id,
+            author_id=self.author_id,
+            addressed=self.addressed_to_bot,
         )
 
     def to_record(self) -> dict:
@@ -74,6 +94,8 @@ class ChannelMessage:
             "reaction_counts": dict(self.reaction_counts),
             "message_type": self.message_type,
             "roles": list(self.roles),
+            "addressed_to_bot": self.addressed_to_bot,
+            "edited_at": self.edited_at.isoformat() if self.edited_at else None,
         }
 
 

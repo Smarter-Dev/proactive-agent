@@ -143,7 +143,9 @@ class ApplicationAPI:
         )
 
     async def get_blocked_users(self) -> BlockedUsersList:
-        response = await self._request("GET", "/privacy/blocked-users")
+        response = await self._request(
+            "GET", "/privacy/blocked-users", params={"visibility_version": "2"}
+        )
         return BlockedUsersList.model_validate(response.json())
 
     async def post_privacy_ack(

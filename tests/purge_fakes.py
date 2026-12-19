@@ -24,7 +24,7 @@ from proactive_agent.api import ApplicationAPIError
 from proactive_agent.contracts import EnabledChannel, NotificationEnvelope
 from proactive_agent.queue import StreamNotification, WakeBatch
 from proactive_agent.runtime import ActionJournal, GuildRuntime
-from proactive_agent.types import ActivationResult
+from proactive_agent.types import ActivationResult, ChannelMessage
 
 ACK_SCHEMA_PATH = (
     Path(__file__).parents[1] / "contracts" / "privacy" / "v1" / "purge_ack.schema.json"
@@ -246,8 +246,54 @@ class FakeEngine:
         )
 
 
+async def confirmed_mention(channel_id, message_id, *, guild_id=None) -> ChannelMessage:
+    """Discord's answer for a notification's message: a member without
+    privacy rules @mentioned the bot."""
+    return ChannelMessage(
+        id=str(message_id),
+        timestamp=datetime.now(UTC),
+        author_id=BYSTANDER,
+        author_name=BYSTANDER_NAME,
+        author_display=BYSTANDER_NAME,
+        is_bot=False,
+        content="hello",
+        reply_to_id=None,
+        mention_user_ids=(),
+        mention_everyone=False,
+        attachment_count=0,
+        sticker_count=0,
+        message_type=0,
+        addressed_to_bot=True,
+    )
+
+
+class UserBlockList:
+    """A privacy list that fully blocks the given members, for tests that
+    need no application API."""
+
+    has_selective_rules = False
+    selective_user_ids = frozenset()
+
+    def __init__(self, *user_ids: str):
+        self.user_ids = frozenset(str(user_id) for user_id in user_ids)
+
+    @property
+    def has_restrictions(self) -> bool:
+        return bool(self.user_ids)
+
+    @property
+    def restricted_user_ids(self) -> frozenset[str]:
+        return self.user_ids
+
+    def is_blocked(self, user_id, message_id=None) -> bool:
+        return str(user_id) in self.user_ids
+
+    def hides_message(self, author_id, message_id, *, addressed) -> bool:
+        return self.is_blocked(author_id, message_id)
+
+
 def make_runtime(redis_client, api, repository, writer) -> GuildRuntime:
-    discord = SimpleNamespace()
+    discord = SimpleNamespace(fetch_message=confirmed_mention)
 
     async def channel(_channel_id):
         return {"name": "general"}

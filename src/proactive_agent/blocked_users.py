@@ -58,6 +58,16 @@ def first_snowflake(moment: datetime) -> int:
     return max(milliseconds, 0) << 22
 
 
+def _written_before(message_id: str | int | None, cutoff: int) -> bool:
+    """True when the id is older than the cutoff or cannot be read."""
+    if message_id is None:
+        return True
+    try:
+        return int(message_id) < cutoff
+    except (TypeError, ValueError):
+        return True
+
+
 class BlockedUsers:
     def __init__(
         self,
@@ -81,6 +91,11 @@ class BlockedUsers:
         self._user_ids: frozenset[str] = frozenset()
         # Opted back in: the first message id each may be read from.
         self._read_from: dict[str, int] = {}
+        # Addressed-only members: only messages addressed to the bot read.
+        self._directed_only: frozenset[str] = frozenset()
+        # Widened back to all messages: ordinary messages before this first
+        # id stay hidden.
+        self._all_from: dict[str, int] = {}
         self.revision: int | None = None
         self.loaded = asyncio.Event()
         self._clock = clock
@@ -119,6 +134,70 @@ class BlockedUsers:
         except (TypeError, ValueError):
             return True
 
+    def hides_message(
+        self,
+        author_id: str | int | None,
+        message_id: str | int | None,
+        *,
+        addressed: bool,
+    ) -> bool:
+        """Whether one message must stay away from the model.
+
+        ``addressed`` comes from Discord's own metadata only: the bot's id in
+        the message's mentions, or a direct reply to a message the bot wrote.
+        A full block or an opt-out cutoff hides even an addressed message,
+        and so does a missing or unreadable id from a member with an opt-out
+        cutoff (nothing then shows it came after opting back in); otherwise
+        an addressed message always reads. An ordinary message is
+        hidden for an addressed-only member, and for a member who widened
+        back to all messages when it was written before the switch (or its
+        id cannot be read).
+        """
+        if author_id is None:
+            return False
+        author = str(author_id)
+        if self.is_blocked(author_id, message_id):
+            return True
+        opted_in_from = self._read_from.get(author)
+        if opted_in_from is not None and _written_before(message_id, opted_in_from):
+            # No readable id: nothing shows the message came after opt-in.
+            return True
+        if addressed:
+            return False
+        if author in self._directed_only:
+            return True
+        cutoff = self._all_from.get(author)
+        if cutoff is None:
+            return False
+        return _written_before(message_id, cutoff)
+
+    @property
+    def selective_user_ids(self) -> frozenset[str]:
+        """Members whose ordinary messages may be hidden while their
+        addressed ones read: deciding needs each message's addressed fact."""
+        return self._directed_only | frozenset(self._all_from)
+
+    @property
+    def has_selective_rules(self) -> bool:
+        return bool(self._directed_only or self._all_from)
+
+    @property
+    def restricted_user_ids(self) -> frozenset[str]:
+        """Every member with a rule: some of their messages may be hidden."""
+        return (
+            self._user_ids
+            | frozenset(self._read_from)
+            | self._directed_only
+            | frozenset(self._all_from)
+        )
+
+    @property
+    def has_restrictions(self) -> bool:
+        """Whether any member's messages may be hidden at all."""
+        return bool(
+            self._user_ids or self._read_from or self._directed_only or self._all_from
+        )
+
     async def refresh(self) -> bool:
         """Fetch the list once. False (and the old list kept) on failure."""
         try:
@@ -146,6 +225,11 @@ class BlockedUsers:
         self._read_from = {
             user_id: first_snowflake(moment)
             for user_id, moment in listing.read_from.items()
+        }
+        self._directed_only = frozenset(listing.directed_only_user_ids)
+        self._all_from = {
+            user_id: first_snowflake(moment)
+            for user_id, moment in listing.all_from.items()
         }
         self.revision = listing.revision
         # Taken before the report, so this replica's enforcing window never

@@ -65,6 +65,7 @@ from proactive_agent.keys import (
     wake_stream_key,
 )
 from proactive_agent.queue import WAKE_GROUP
+from proactive_agent.saved_text import TRANSCRIPT_LINE_START
 from proactive_agent.usage_meter import UsageMeter, wake_meter
 
 logger = logging.getLogger(__name__)
@@ -157,7 +158,7 @@ def history_needs_no_fold(history: list[dict], user_id: str, names: list[str]) -
                 continue  # the agent's own note, written about named people
             for line in content.splitlines():
                 line = line.strip()
-                if line.startswith("[id=") and not (
+                if TRANSCRIPT_LINE_START.match(line) and not (
                     MEMBER_LINE_PREFIX.match(line) or _SKIM_LINE_PREFIX.match(line)
                 ):
                     return False

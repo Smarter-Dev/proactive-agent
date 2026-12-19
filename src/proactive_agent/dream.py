@@ -43,6 +43,7 @@ from proactive_agent.agent import (
     without_system_prompts,
     without_thinking,
 )
+from proactive_agent.channel_labels import channel_names_withheld
 from proactive_agent.errors import exception_trace
 from proactive_agent.history import HistoryChecksumError, StaleHistoryError
 from proactive_agent.idle import renew_fence, try_fence
@@ -244,7 +245,12 @@ class DreamService:
             history: list[ModelMessage] = (
                 list(
                     ModelMessagesTypeAdapter.validate_json(
-                        json.dumps(scrub_history(snapshot.history, self._blocked_users))
+                        json.dumps(
+                            channel_names_withheld(
+                                scrub_history(snapshot.history, self._blocked_users),
+                                self._blocked_users,
+                            )
+                        )
                     )
                 )
                 if snapshot is not None

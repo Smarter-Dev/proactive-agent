@@ -9,12 +9,20 @@ from urllib.parse import quote
 
 import httpx
 
+from proactive_agent.message_privacy import (
+    REPLY_MESSAGE_TYPE,
+    MessageFacts,
+    addressed_to_bot,
+    message_hidden,
+)
 from proactive_agent.optout_gate import scrub_blocked_ids
 from proactive_agent.types import BlockedMessage, ChannelMessage
 
 DISCORD_API_BASE = "https://discord.com/api/v10"
 # Discord's limit on an audit-log reason.
 AUDIT_LOG_REASON_MAX = 512
+# A message lookup that proves the message is gone or out of reach.
+MESSAGE_UNAVAILABLE_STATUSES = frozenset({403, 404})
 
 
 class DiscordRESTError(Exception):
@@ -41,9 +49,15 @@ class DiscordREST:
         transport: httpx.AsyncBaseTransport | None = None,
         api_base: str = DISCORD_API_BASE,
         blocked_users=None,
+        bot_user_id: str | None = None,
     ):
-        # Anything with is_blocked(user_id); None blocks nobody (tests/evals).
+        # Anything with is_blocked(user_id) and hides_message(...); None
+        # blocks nobody (tests/evals).
         self._blocked_users = blocked_users
+        # The bot's own Discord id, which decides whether a message is
+        # addressed to it. Until known (identify()) no message is, so an
+        # addressed-only member's messages all stay hidden.
+        self.bot_user_id = bot_user_id
         self._client = httpx.AsyncClient(
             base_url=api_base,
             headers={
@@ -60,6 +74,12 @@ class DiscordREST:
 
     async def current_user(self) -> dict[str, Any]:
         return (await self._request("GET", "/users/@me")).json()
+
+    async def identify(self) -> dict[str, Any]:
+        """The bot's own user, whose id this client keeps from now on."""
+        me = await self.current_user()
+        self.bot_user_id = str(me["id"])
+        return me
 
     async def guild(self, guild_id: str) -> dict[str, Any]:
         return (await self._request("GET", f"/guilds/{guild_id}")).json()
@@ -93,7 +113,9 @@ class DiscordREST:
             await self._request("GET", f"/channels/{channel_id}/messages/{message_id}")
         ).json()
         role_names = await self._roles(guild_id) if guild_id else {}
-        return self._message(record, role_names)
+        return self._message(
+            record, role_names, await self._referenced_author(record, channel_id)
+        )
 
     async def channel_history(
         self,
@@ -113,7 +135,12 @@ class DiscordREST:
             )
         ).json()
         role_names = await self._roles(guild_id)
-        messages = [self._message(record, role_names) for record in records]
+        messages = [
+            self._message(
+                record, role_names, await self._referenced_author(record, channel_id)
+            )
+            for record in records
+        ]
         messages.reverse()
         return messages
 
@@ -184,18 +211,65 @@ class DiscordREST:
         self._role_names[guild_id] = cached
         return cached
 
+    async def _referenced_author(
+        self, record: dict[str, Any], channel_id: str
+    ) -> str | None:
+        """Who wrote the message a reply answers; None when unknown.
+
+        Discord embeds the replied-to message; ``null`` means it was deleted
+        (unknown). When the preview is left out, the message is fetched: gone
+        or out of reach is unknown too, any other failure raises.
+        """
+        reference = record.get("message_reference") or {}
+        if int(record.get("type", 0)) != REPLY_MESSAGE_TYPE or not reference.get(
+            "message_id"
+        ):
+            return None
+        if "referenced_message" in record:
+            referenced = record["referenced_message"] or {}
+            author = referenced.get("author") or {}
+            return str(author["id"]) if author.get("id") is not None else None
+        parent_channel = str(reference.get("channel_id") or channel_id)
+        try:
+            response = await self._request(
+                "GET",
+                f"/channels/{parent_channel}/messages/{reference['message_id']}",
+            )
+        except DiscordRESTError as error:
+            if error.status_code in MESSAGE_UNAVAILABLE_STATUSES:
+                return None
+            raise
+        author = response.json().get("author") or {}
+        return str(author["id"]) if author.get("id") is not None else None
+
+    def _hidden(self, record: dict[str, Any], addressed: bool) -> bool:
+        author = record.get("author") or {}
+        if author.get("id") is None:
+            return False
+        return message_hidden(
+            self._blocked_users,
+            MessageFacts(
+                message_id=str(record.get("id")),
+                author_id=str(author["id"]),
+                addressed=addressed,
+            ),
+        )
+
     def _blocked(self, user_id, message_id=None) -> bool:
         return self._blocked_users is not None and self._blocked_users.is_blocked(
             str(user_id), message_id
         )
 
-    def _replies_to_blocked(self, record: dict[str, Any]) -> bool:
-        # Discord embeds the replied-to message; a reply to a blocked author
-        # must not carry that message's id into the transcript.
+    def _replies_to_hidden(self, record: dict[str, Any]) -> bool:
+        """Whether the replied-to message is hidden by its own facts.
+
+        A reply to a hidden message must not carry that message's id into
+        the transcript. The parent's own parent is not known here, so it
+        counts as addressed only by mentioning the bot.
+        """
         referenced = record.get("referenced_message") or {}
-        author = referenced.get("author") or {}
-        return author.get("id") is not None and self._blocked(
-            author["id"], referenced.get("id")
+        return self._hidden(
+            referenced, addressed_to_bot(referenced, self.bot_user_id, None)
         )
 
     def _without_blocked_ids(self, content: str) -> str:
@@ -208,15 +282,21 @@ class DiscordREST:
         return scrub_blocked_ids(content, self._blocked_users)
 
     def _message(
-        self, record: dict[str, Any], role_names: dict[str, str]
+        self,
+        record: dict[str, Any],
+        role_names: dict[str, str],
+        referenced_author_id: str | None = None,
     ) -> ChannelMessage | BlockedMessage:
         """The common boundary where a Discord message becomes model input.
 
-        A blocked author's message becomes a BlockedMessage carrying nothing
-        but its position; other messages lose mentions of blocked users.
+        A hidden message (blocked author, or an addressed-only member's
+        message not addressed to the bot) becomes a BlockedMessage carrying
+        nothing but its position; other messages lose mentions of blocked
+        users.
         """
         author = record["author"]
-        if self._blocked(author["id"], record.get("id")):
+        addressed = addressed_to_bot(record, self.bot_user_id, referenced_author_id)
+        if self._hidden(record, addressed):
             return BlockedMessage()
         mentions = record.get("mentions", ())
         member = record.get("member") or {}
@@ -246,7 +326,7 @@ class DiscordREST:
             reply_to_id=(
                 str(reference["message_id"])
                 if reference.get("message_id") is not None
-                and not self._replies_to_blocked(record)
+                and not self._replies_to_hidden(record)
                 else None
             ),
             mention_user_ids=tuple(
@@ -257,6 +337,14 @@ class DiscordREST:
             sticker_count=len(record.get("sticker_items", ())),
             message_type=int(record.get("type", 0)),
             reaction_counts=reaction_counts,
+            addressed_to_bot=addressed,
+            edited_at=(
+                datetime.fromisoformat(
+                    record["edited_timestamp"].replace("Z", "+00:00")
+                )
+                if record.get("edited_timestamp")
+                else None
+            ),
             roles=tuple(
                 role_names[role_id]
                 for role_id in member.get("roles", ())

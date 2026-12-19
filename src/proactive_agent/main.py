@@ -75,7 +75,9 @@ async def run() -> None:
         lease_seconds=settings.proactive_lease_seconds,
         reclaim_idle_seconds=settings.proactive_reclaim_idle_seconds,
     )
-    me = await discord.current_user()
+    # Keeps the bot's own id, which decides whether a message is addressed
+    # to it (smarter-dev #2).
+    me = await discord.identify()
 
     async def build_runtime(guild_id: str) -> GuildRuntime:
         guild = await discord.guild(guild_id)

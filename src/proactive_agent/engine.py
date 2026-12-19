@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC
 from pathlib import Path
 
 from pydantic_ai import Agent
@@ -19,11 +18,15 @@ from proactive_agent.agent import (
     usage_dict,
 )
 from proactive_agent.brief import whole_head_sent
-from proactive_agent.contracts import NotificationEnvelope
 from proactive_agent.environment import (
     ChannelEnvironment,
     InstructionStore,
     WakeActions,
+)
+from proactive_agent.message_privacy import LedgeredText
+from proactive_agent.notification_privacy import (
+    CheckedNotification,
+    render_checked_notifications,
 )
 from proactive_agent.types import ActivationResult
 from proactive_agent.usage_meter import UsageMeter, wake_meter
@@ -77,49 +80,75 @@ def render_channel_instructions(
     return "\n".join(sections)
 
 
-def render_notifications(
-    notifications: tuple[NotificationEnvelope, ...], dropped: int = 0
-) -> str:
-    lines = ["NOTIFICATIONS since your last wake (oldest first):"]
-    if dropped:
-        lines.append(f"({dropped} older notifications were dropped)")
-    for notification in notifications:
-        stamp = notification.created_at.astimezone(UTC).strftime("%H:%M")
-        channel = notification.channel_name or notification.channel_id
-        if notification.channel_name and notification.channel_id:
-            # The brief lists the channels only now and then (#278); each
-            # notification says which id to act on.
-            channel = f"{channel}, channel_id={notification.channel_id}"
-        channel_prefix = f"[#{channel}] " if channel else ""
-        lines.append(
-            f"{channel_prefix}[{stamp} UTC, {notification.kind}] {notification.body}"
-        )
-    return "\n".join(lines)
+def render_notifications(notifications, dropped: int = 0) -> str:
+    return render_checked_notifications(as_checked(notifications), dropped).text
+
+
+def as_checked(notifications) -> list[CheckedNotification]:
+    """Checked notifications as given; an envelope nobody checked reads
+    unverified."""
+    return [
+        notification
+        if isinstance(notification, CheckedNotification)
+        else CheckedNotification.unchecked(notification)
+        for notification in notifications
+    ]
 
 
 WAKE_GUIDANCE = (_PROMPTS / "wake_guidance.md").read_text(encoding="utf-8")
 
 
 def build_wake_brief(
-    notifications: tuple[NotificationEnvelope, ...],
+    notifications,
     dropped: int,
     *,
     instruction_stores: dict[str, InstructionStore],
     enabled_channels: dict[str, str],
     notifications_only: bool = False,
 ) -> str:
+    return build_ledgered_wake_brief(
+        notifications,
+        dropped,
+        instruction_stores=instruction_stores,
+        enabled_channels=enabled_channels,
+        notifications_only=notifications_only,
+    ).text
+
+
+def build_ledgered_wake_brief(
+    notifications,
+    dropped: int,
+    *,
+    instruction_stores: dict[str, InstructionStore],
+    enabled_channels: dict[str, str],
+    notifications_only: bool = False,
+) -> LedgeredText:
     """The brief's notifications, then, unless ``notifications_only``, the
     watch instructions and the closing guidance; the guild runtime has the
     guidance in its system prompt and sends the instructions as they
-    change (#278)."""
+    change (#278). The ledger describes the notifications' members'
+    messages; the rest is the agent's own text."""
+    rendered = render_checked_notifications(as_checked(notifications), dropped)
     if notifications_only:
-        return render_notifications(notifications, dropped)
-    return f"""\
-{render_notifications(notifications, dropped)}
+        return rendered
+    return joined_blocks(
+        rendered,
+        LedgeredText.plain(
+            render_channel_instructions(instruction_stores, enabled_channels)
+        ),
+        LedgeredText.plain(WAKE_GUIDANCE),
+    )
 
-{render_channel_instructions(instruction_stores, enabled_channels)}
 
-{WAKE_GUIDANCE}"""
+def joined_blocks(*blocks: LedgeredText) -> LedgeredText:
+    """The non-empty blocks with one blank line between each."""
+    kept = [block for block in blocks if block.text]
+    if not kept:
+        return LedgeredText.plain("")
+    joined = kept[0]
+    for block in kept[1:]:
+        joined = joined + LedgeredText.plain("") + block
+    return joined
 
 
 @dataclass
@@ -134,7 +163,7 @@ class AgentEngine:
     async def wake(
         self,
         *,
-        notifications: tuple[NotificationEnvelope, ...],
+        notifications,
         dropped: int,
         enabled_channels: dict[str, str],
         instruction_stores: dict[str, InstructionStore],
@@ -174,20 +203,21 @@ class AgentEngine:
         if not isinstance(deps, AgentDeps):
             raise TypeError("deps_factory must return AgentDeps")
         self.last_deps = deps
-        rest = build_wake_brief(
+        rest = build_ledgered_wake_brief(
             notifications,
             dropped,
             instruction_stores=instruction_stores,
             enabled_channels=enabled_channels,
             notifications_only=full_brief_preamble is not None,
         )
-        brief: str | Callable = "\n\n".join(
-            block for block in (brief_preamble, rest) if block
+        brief: LedgeredText | Callable = joined_blocks(
+            LedgeredText.plain(brief_preamble), rest
         )
         if full_brief_preamble is not None:
-            short, full = brief, f"{full_brief_preamble}\n\n{rest}"
+            short = brief
+            full = joined_blocks(LedgeredText.plain(full_brief_preamble), rest)
 
-            def brief_for(history) -> str:
+            def brief_for(history) -> LedgeredText:
                 return short if whole_head_sent(history) else full
 
             brief = brief_for

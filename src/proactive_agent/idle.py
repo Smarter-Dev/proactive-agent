@@ -72,6 +72,7 @@ from proactive_agent.agent import (
     memory_note_pair,
     purge_agent_history,
 )
+from proactive_agent.channel_labels import channel_names_withheld
 from proactive_agent.errors import exception_trace
 from proactive_agent.fold_cost import (
     ESTIMATE_RATIO_FLOOR,
@@ -286,7 +287,12 @@ class IdleHistoryCompactor:
             # The summariser never reads someone who opted out (#100).
             history: list[ModelMessage] = list(
                 ModelMessagesTypeAdapter.validate_json(
-                    json.dumps(scrub_history(snapshot.history, self._blocked_users))
+                    json.dumps(
+                        channel_names_withheld(
+                            scrub_history(snapshot.history, self._blocked_users),
+                            self._blocked_users,
+                        )
+                    )
                 )
             )
         except (HistoryChecksumError, ValidationError):

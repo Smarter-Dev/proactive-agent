@@ -45,6 +45,12 @@
       "items": {"type": "string", "pattern": "^[0-9]{1,20}$"},
       "maxItems": 100
     },
+    "source_message_ids": {
+      "type": "array",
+      "items": {"type": "string", "pattern": "^[0-9]{1,20}$"},
+      "uniqueItems": true,
+      "maxItems": 1000
+    },
     "wakes": {"type": "boolean"},
     "passive": {"type": "boolean"},
     "watcher_usage": {
