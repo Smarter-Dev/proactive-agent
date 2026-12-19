@@ -43,6 +43,10 @@ NOTIFICATION_HEADER = re.compile(
     r"(?:\[channel_id=(?P<channel_id>[0-9]{15,22})\] )?"
     rf"\[(?P<stamp>\d{{2}}:\d{{2}} UTC|{ISO_STAMP}), (?P<kind>\w+)\] "
 )
+# A line that opens as a notification header does ("[#") but is none this
+# parser reads: a format it does not know. It is no brief's own text.
+UNRECOGNIZED_HEADER = re.compile(r"^\[#")
+UNRECOGNIZED_HEADER_KIND = "unrecognized"
 # The block of watch instructions that follows a full brief's notifications.
 INSTRUCTIONS_HEADING = "YOUR WATCH INSTRUCTIONS BY CHANNEL:"
 # A channel part as the worker wrote it (name and id) or as the embedded bot
@@ -93,22 +97,37 @@ class SavedNotification:
 def saved_notifications(text: str) -> list[SavedNotification]:
     """The text's lines grouped by notification: a header line starts one,
     and it runs to the next header, the watch instructions, or the end.
-    Lines before the first header, and the instructions, belong to none."""
-    blocks: list[tuple[re.Match | None, list[str]]] = []
+    Lines before the first header, and the instructions, belong to none.
+    Among those, a line that opens as a header but is none this parser reads
+    starts a notification of UNRECOGNIZED_HEADER_KIND, so what follows it is
+    never taken for the brief's own text."""
+    blocks: list[tuple[re.Match | str | None, list[str]]] = []
     for line in text.split("\n"):
         header = NOTIFICATION_HEADER.match(line)
         if header is not None:
             blocks.append((header, [line]))
-        elif line == INSTRUCTIONS_HEADING or not blocks:
+        elif line == INSTRUCTIONS_HEADING:
+            blocks.append((None, [line]))
+        elif _belongs_to_none(blocks) and UNRECOGNIZED_HEADER.match(line):
+            blocks.append((UNRECOGNIZED_HEADER_KIND, [line]))
+        elif not blocks:
             blocks.append((None, [line]))
         else:
             blocks[-1][1].append(line)
     return [_notification(header, lines) for header, lines in blocks]
 
 
-def _notification(header: re.Match | None, lines: list[str]) -> SavedNotification:
+def _belongs_to_none(blocks: list[tuple[re.Match | str | None, list[str]]]) -> bool:
+    """Whether the next line, unless it starts a block, belongs to no
+    notification: it is the text's first, or follows such lines."""
+    return not blocks or blocks[-1][0] is None
+
+
+def _notification(header: re.Match | str | None, lines: list[str]) -> SavedNotification:
     if header is None:
         return SavedNotification(None, tuple(lines))
+    if header == UNRECOGNIZED_HEADER_KIND:
+        return SavedNotification(UNRECOGNIZED_HEADER_KIND, tuple(lines))
     opening = _opening(lines)
     sent = list(_SENT_MESSAGE.finditer(opening))
     senders = list(_SENDER.finditer(opening, 0, sent[-1].start())) if sent else []

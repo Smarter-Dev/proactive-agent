@@ -129,8 +129,9 @@ def without_reply_previews(records: dict[str, dict]) -> dict[str, dict]:
 
 # The guild's channel list: the fixture channel, and another of the same
 # name, as Discord lists it (threads are not listed).
+FIXTURE_CHANNEL = {"id": CHANNEL, "name": "general", "type": 0, "guild_id": GUILD}
 GUILD_CHANNELS = [
-    {"id": CHANNEL, "name": "general", "type": 0, "guild_id": GUILD},
+    FIXTURE_CHANNEL,
     {"id": "820000000000000001", "name": "random", "type": 0, "guild_id": GUILD},
     {"id": "820000000000000002", "name": "twins", "type": 0, "guild_id": GUILD},
     {"id": "820000000000000003", "name": "twins", "type": 0, "guild_id": GUILD},
@@ -154,6 +155,8 @@ class FakeDiscordServer:
             return httpx.Response(200, json=[])
         if path == f"/api/v10/guilds/{GUILD}/channels":
             return httpx.Response(200, json=GUILD_CHANNELS)
+        if path == f"/api/v10/channels/{CHANNEL}":
+            return httpx.Response(200, json=FIXTURE_CHANNEL)
         if path == prefix:
             newest_first = sorted(self.records.values(), key=lambda r: r["id"])[::-1]
             before = request.url.params.get("before")

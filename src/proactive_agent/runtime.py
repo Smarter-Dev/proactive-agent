@@ -27,6 +27,11 @@ from proactive_agent.agent import (
     strip_claude_thinking,
 )
 from proactive_agent.brief import Channels, memory_changes, recipe_changes, told
+from proactive_agent.channel_labels import (
+    THREAD_CHANNEL_TYPES,
+    title_hidden,
+    withhold_unshown_channel_names,
+)
 from proactive_agent.channel_mentions import channel_names, link_parts, names_a_channel
 from proactive_agent.contracts import ControlCommand, NotificationEnvelope
 from proactive_agent.discord import DiscordRESTError
@@ -103,12 +108,11 @@ HISTORY_FETCH_LIMIT = 60
 # history would otherwise repeat it every few minutes for hours.
 FAILURE_NOTICE_INTERVAL_SECONDS = 6 * 60 * 60
 FAILURE_NOTICE_ERROR_LIMIT = 1500
-# Whole-forum support (#248): GUILD_FORUM and GUILD_MEDIA, and the thread
-# types a forum's posts are, which are also the threads of a text or
+# Whole-forum support (#248): GUILD_FORUM and GUILD_MEDIA. A forum's posts
+# are threads (THREAD_CHANNEL_TYPES), as are the threads of a text or
 # announcement channel (#529). A thread never moves, so its parent is
 # remembered.
 FORUM_CHANNEL_TYPES = frozenset({15, 16})
-THREAD_CHANNEL_TYPES = frozenset({10, 11, 12})
 PRIVATE_THREAD_TYPE = 12
 FORUM_PARENT_CACHE_MAX_ENTRIES = 10_000
 
@@ -125,18 +129,6 @@ def thread_title(
     if title_hidden(post, blocked_users):
         return HIDDEN_POST_TITLE
     return post.get("name") or post.get("id") or fallback
-
-
-def title_hidden(thread: dict, blocked_users) -> bool:
-    """Whether a thread's title is withheld: it is its author's words, never
-    addressed to the bot, so a member who opted out or allows only
-    addressed messages has it hidden."""
-    owner_id = thread.get("owner_id")
-    return (
-        owner_id is not None
-        and blocked_users is not None
-        and blocked_users.hides_message(owner_id, thread.get("id"), addressed=False)
-    )
 
 
 def thread_label(post: dict, parent: dict, blocked_users=None) -> str:
@@ -540,8 +532,11 @@ class GuildRuntime:
 
         await self._load_history()
         await self._recheck_unledgered_history()
+        await self._withhold_unshown_channel_names(fetched_channels)
         self._scrub_runner_history()
-        checked_notifications = await self._checked_notifications(notifications)
+        checked_notifications = await self._checked_notifications(
+            notifications, fetched_channels
+        )
         if (
             not self.memory_refreshed_at
             or time.monotonic() - self.memory_refreshed_at >= MEMORY_REFRESH_SECONDS
@@ -682,7 +677,9 @@ class GuildRuntime:
 
         async def drain_notifications() -> str | LedgeredText:
             arrived, dropped = await self.queue.drain_midrun(batch)
-            checked = await self._checked_notifications(self._without_blocked(arrived))
+            checked = await self._checked_notifications(
+                self._without_blocked(arrived), fetched_channels
+            )
             if not checked:
                 return "No new notifications."
             # The tools and dispatch read this same dict, so a post that
@@ -885,7 +882,9 @@ class GuildRuntime:
             kept.append(notification)
         return kept
 
-    async def _checked_notifications(self, notifications) -> list[CheckedNotification]:
+    async def _checked_notifications(
+        self, notifications, fetched_channels: dict[str, dict]
+    ) -> list[CheckedNotification]:
         """The notifications checked with Discord against the list
         (notification_privacy); with no list, read unverified."""
         if self.blocked_users is None:
@@ -895,6 +894,7 @@ class GuildRuntime:
             discord=self.discord,
             blocked_users=self.blocked_users,
             guild_id=self.guild_id,
+            known_channels=fetched_channels,
         )
 
     async def _recheck_unledgered_history(self) -> None:
@@ -910,19 +910,28 @@ class GuildRuntime:
         rechecked = await recheck_unledgered_reads(
             dumped, self.discord, self.blocked_users, guild_id=self.guild_id
         )
-        if rechecked == dumped:
+        self._adopt_revised_history(dumped, rechecked)
+
+    async def _withhold_unshown_channel_names(
+        self, fetched_channels: dict[str, dict]
+    ) -> None:
+        """Replace each saved channel name Discord does not show may be
+        shown now (channel_labels): a thread's title whose owner limited
+        access since it was saved, whoever wrote the messages under it.
+        Runs after the recheck, whose rebuilt headers name channels by id."""
+        if self.blocked_users is None or not self.engine.agent_runner.history:
             return
-        # A rebuilt text edits a past turn, and Claude thinking signed after
-        # it no longer matches its prefix; drop those blocks with it.
-        first_edit = next(
-            index
-            for index, (before, after) in enumerate(zip(dumped, rechecked, strict=True))
-            if before != after
+        dumped = json.loads(
+            ModelMessagesTypeAdapter.dump_json(self.engine.agent_runner.history)
         )
-        self.engine.agent_runner.history = strip_claude_thinking(
-            list(ModelMessagesTypeAdapter.validate_python(rechecked)),
-            start=first_edit,
+        withheld = await withhold_unshown_channel_names(
+            dumped,
+            self.discord,
+            self.blocked_users,
+            guild_id=self.guild_id,
+            known_channels=fetched_channels,
         )
+        self._adopt_revised_history(dumped, withheld)
 
     def _scrub_runner_history(self) -> None:
         """Blank opted-out members in the history the model is about to see.
@@ -937,18 +946,22 @@ class GuildRuntime:
         dumped = json.loads(
             ModelMessagesTypeAdapter.dump_json(self.engine.agent_runner.history)
         )
-        scrubbed = scrub_history(dumped, self.blocked_users)
-        if scrubbed == dumped:
+        self._adopt_revised_history(dumped, scrub_history(dumped, self.blocked_users))
+
+    def _adopt_revised_history(self, dumped: list[dict], revised: list[dict]) -> None:
+        """Give the runner the revised history, when it differs from the
+        dumped one it was made from."""
+        if revised == dumped:
             return
-        # Blanking a line edits a past turn, and Claude thinking signed after
+        # A revised text edits a past turn, and Claude thinking signed after
         # it no longer matches its prefix; drop those blocks with it.
         first_edit = next(
             index
-            for index, (before, after) in enumerate(zip(dumped, scrubbed, strict=True))
+            for index, (before, after) in enumerate(zip(dumped, revised, strict=True))
             if before != after
         )
         self.engine.agent_runner.history = strip_claude_thinking(
-            list(ModelMessagesTypeAdapter.validate_python(scrubbed)),
+            list(ModelMessagesTypeAdapter.validate_python(revised)),
             start=first_edit,
         )
 

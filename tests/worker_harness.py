@@ -34,31 +34,39 @@ from proactive_agent.history import DebouncedHistoryWriter, GuildHistoryReposito
 from proactive_agent.parity import build_proactive_agent
 from proactive_agent.queue import StreamNotification, WakeBatch
 
+TEXT_CHANNEL = {"id": CHANNEL, "name": "general", "type": 0, "guild_id": GUILD}
+
 
 class WorkerDiscord(FakeDiscordServer):
-    """The fixture's Discord, also answering the runtime's channel reads;
-    it fails with a server error for each message in ``failing_message_ids``."""
+    """The fixture's Discord, also answering the runtime's channel reads:
+    the fixture channel is ``channel`` (a text channel unless given), and
+    the guild lists ``listed_channels`` (that channel unless given; a
+    thread is never listed). It fails with a server error for each message
+    in ``failing_message_ids``."""
 
     def __init__(
         self,
         records: dict[str, dict] | None = None,
         failing_message_ids: frozenset[str] = frozenset(),
+        channel: dict = TEXT_CHANNEL,
+        listed_channels: list[dict] | None = None,
     ):
         super().__init__(records)
         self.failing_message_ids = failing_message_ids
+        self.channel = channel
+        self.listed_channels = [channel] if listed_channels is None else listed_channels
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path.rsplit("/", 1)[-1] in self.failing_message_ids:
             self.requests.append(path)
             return httpx.Response(500, json={})
-        channel = {"id": CHANNEL, "name": "general", "type": 0, "guild_id": GUILD}
         if path == f"/api/v10/channels/{CHANNEL}":
             self.requests.append(path)
-            return httpx.Response(200, json=channel)
+            return httpx.Response(200, json=self.channel)
         if path == f"/api/v10/guilds/{GUILD}/channels":
             self.requests.append(path)
-            return httpx.Response(200, json=[channel])
+            return httpx.Response(200, json=self.listed_channels)
         return super().handler(request)
 
 
@@ -70,6 +78,8 @@ class Guild:
         self,
         records: dict[str, dict] | None = None,
         failing_message_ids: frozenset[str] = frozenset(),
+        channel: dict = TEXT_CHANNEL,
+        listed_channels: list[dict] | None = None,
     ):
         self.redis = fakeredis.aioredis.FakeRedis()
         self.api = ListAPI()
@@ -78,6 +88,8 @@ class Guild:
         self.blocked = BlockedUsers(self.api, self.redis)
         self.records = records
         self.failing_message_ids = failing_message_ids
+        self.channel = channel
+        self.listed_channels = listed_channels
 
     async def set_list(self, **listing) -> None:
         await switch_list(self.blocked, self.api, **listing)
@@ -106,9 +118,12 @@ class Worker:
             repository, guild.api, debounce_seconds=0, blocked_users=guild.blocked
         )
         runtime = make_runtime(guild.redis, guild.api, repository, writer)
-        discord = WorkerDiscord(guild.records, guild.failing_message_ids).client(
-            guild.blocked
-        )
+        discord = WorkerDiscord(
+            guild.records,
+            guild.failing_message_ids,
+            guild.channel,
+            guild.listed_channels,
+        ).client(guild.blocked)
         await discord.identify()
         worker = cls(guild, runtime, writer, discord)
         model = FunctionModel(worker.respond)

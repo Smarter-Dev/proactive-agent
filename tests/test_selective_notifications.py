@@ -303,7 +303,10 @@ async def test_a_summary_needing_more_lookups_than_are_left_is_withheld():
     )
 
     assert checked.body.text == WITHHELD_SUMMARY
-    assert not any("/channels/" in path for path in server.requests)
+    # Only the channel itself is read, for its name (channel_labels).
+    assert [path for path in server.requests if "/channels/" in path] == [
+        f"/api/v10/channels/{CHANNEL}"
+    ]
 
 
 async def test_an_unsourced_summary_reads_until_a_rule_applies():
@@ -472,7 +475,10 @@ async def test_a_mode_change_reads_as_written():
     [checked], server = await check(blocked, [change])
 
     assert checked.body.text == "Monitoring mode changed to active."
-    assert not any("/channels/" in path for path in server.requests)
+    # Only the channel itself is read, for its name (channel_labels).
+    assert [path for path in server.requests if "/channels/" in path] == [
+        f"/api/v10/channels/{CHANNEL}"
+    ]
 
 
 async def test_the_rendered_brief_ledger_matches_its_text():

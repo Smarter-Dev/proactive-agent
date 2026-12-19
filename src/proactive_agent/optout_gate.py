@@ -30,6 +30,7 @@ from proactive_agent.message_privacy import (
 from proactive_agent.saved_text import (
     ADDRESSED_KINDS,
     TRANSCRIPT_LINE_START,
+    UNRECOGNIZED_HEADER_KIND,
     SavedNotification,
     saved_notifications,
 )
@@ -201,6 +202,8 @@ def withhold_unchecked_notifications(text: str, blocked_users) -> str:
 
 
 def _vouched_for(notification: SavedNotification, restricted: frozenset[str]) -> bool:
+    if notification.kind == UNRECOGNIZED_HEADER_KIND:
+        return False
     if notification.kind in SUMMARIZING_KINDS:
         return False
     if notification.kind in ADDRESSED_KINDS and notification.author_id is None:

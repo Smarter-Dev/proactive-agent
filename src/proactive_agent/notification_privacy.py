@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from datetime import UTC
 
 from proactive_agent.blocked_users import first_snowflake
+from proactive_agent.channel_labels import ChannelNameCheck
 from proactive_agent.contracts import NotificationEnvelope
 from proactive_agent.discord import MESSAGE_UNAVAILABLE_STATUSES, DiscordRESTError
 from proactive_agent.environment import ChannelEnvironment
@@ -63,10 +64,13 @@ _REACTOR = re.compile(r"\(id ([0-9]{1,20})\) reacted ")
 
 @dataclass(frozen=True)
 class CheckedNotification:
-    """A notification and the body the model reads, with its ledger."""
+    """A notification and the body the model reads, with its ledger, and
+    whether its channel's name may be shown (channel_labels); the channel's
+    id is shown when it may not."""
 
     envelope: NotificationEnvelope
     body: LedgeredText
+    channel_name_shown: bool = True
 
     @classmethod
     def unchecked(cls, envelope: NotificationEnvelope) -> CheckedNotification:
@@ -85,6 +89,7 @@ class _NotificationChecker:
     blocked_users: object
     guild_id: str
     lookups_left: int
+    channel_names: ChannelNameCheck
 
     def __post_init__(self) -> None:
         # Messages already read, by channel then id; None for one Discord
@@ -113,7 +118,16 @@ class _NotificationChecker:
             body = LedgeredText.plain(envelope.body)
         if body is None:
             return None
-        return CheckedNotification(envelope, body)
+        return CheckedNotification(
+            envelope, body, await self._channel_name_shown(envelope)
+        )
+
+    async def _channel_name_shown(self, envelope: NotificationEnvelope) -> bool:
+        """A thread's name is its title, its owner's words whoever wrote
+        the message; it is shown only while Discord shows it may be."""
+        if not self._restricted or envelope.channel_name in ("", envelope.channel_id):
+            return True
+        return await self.channel_names.id_shown(envelope.channel_id)
 
     async def _addressed(self, envelope: NotificationEnvelope) -> LedgeredText | None:
         """The bot's verbatim body, kept when Discord shows the message and
@@ -283,10 +297,17 @@ async def check_notifications(
     blocked_users,
     guild_id: str,
     max_lookups: int = MAX_NOTIFICATION_LOOKUPS,
+    known_channels: dict[str, dict] | None = None,
 ) -> list[CheckedNotification]:
     """The notifications the model may read, in order, each with its
-    ledgered body; dropped ones are left out."""
-    checker = _NotificationChecker(discord, blocked_users, guild_id, max_lookups)
+    ledgered body; dropped ones are left out. ``known_channels`` are the
+    channels already read this wake, by id."""
+    channel_names = ChannelNameCheck(
+        discord, blocked_users, guild_id, known_channels=known_channels
+    )
+    checker = _NotificationChecker(
+        discord, blocked_users, guild_id, max_lookups, channel_names
+    )
     checked = []
     for envelope in notifications:
         result = await checker.check(envelope)
@@ -304,16 +325,20 @@ def render_checked_notifications(notifications, dropped: int = 0) -> LedgeredTex
     for notification in notifications:
         envelope = notification.envelope
         rendered += LedgeredText(
-            text=_notification_prefix(envelope) + notification.body.text,
+            text=_notification_prefix(envelope, notification.channel_name_shown)
+            + notification.body.text,
             segments=notification.body.segments,
         )
     return rendered
 
 
-def _notification_prefix(envelope: NotificationEnvelope) -> str:
+def _notification_prefix(
+    envelope: NotificationEnvelope, channel_name_shown: bool = True
+) -> str:
     stamp = envelope.created_at.astimezone(UTC).strftime("%H:%M")
-    channel = envelope.channel_name or envelope.channel_id
-    if envelope.channel_name and envelope.channel_id:
+    channel_name = envelope.channel_name if channel_name_shown else ""
+    channel = channel_name or envelope.channel_id
+    if channel_name and envelope.channel_id:
         # The brief lists the channels only now and then (#278); each
         # notification says which id to act on.
         channel = f"{channel}, channel_id={envelope.channel_id}"
