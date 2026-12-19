@@ -10,8 +10,11 @@ The worker's own channel list, watch-instruction headings and
 nia allowed everything still holds her title after she opts out or allows
 only messages addressed to the bot.
 
-So, while any member has a rule, each channel name in such a line is shown
-only when Discord shows now that it may be: it is the channel's current
+So each channel name in such a saved line is shown only when Discord
+shows now that it may be (in saved history whether or not any member has a
+rule, since a name the channel no longer has is stale either way; in idle
+and dream summaries and queued notifications while any member has one): it
+is the channel's current
 name, and the channel is not a thread (its name is the admins'), or is a
 thread whose owner's rules do not hide its title (title_hidden). Any other
 name (an old name, a hidden title, a thread with no owner, a channel
@@ -125,17 +128,25 @@ def channel_label(line: str) -> ChannelLabel | None:
 
 
 def _header_label(header: re.Match) -> ChannelLabel | None:
+    """The embedded bot's ``[channel_id=…]`` field names the channel, so
+    when it is there the whole label is a name to check against it (an
+    all-digit title, or one shaped like the worker's label, included); it
+    shows no name only when it is that id. Without the field, a label that
+    is an id alone (older embedded bots) shows none, and the worker's
+    ``name, channel_id=…`` label gives both."""
     channel = header["channel"]
     if channel is None:
         return None
     start, end = header.span("channel")
+    if header["channel_id"] is not None:
+        return _label(start, end, channel, header["channel_id"])
     worker_label = _WORKER_LABEL.match(channel)
     if worker_label is not None:
         name = worker_label["name"]
         return _label(start, start + len(name), name, worker_label["id"])
     if _CHANNEL_ID.match(channel) or channel == UNCHECKED_CHANNEL_NAME:
         return None
-    return _label(start, end, channel, header["channel_id"])
+    return _label(start, end, channel, None)
 
 
 def _label(
@@ -341,9 +352,11 @@ async def withhold_unshown_channel_names(
     max_lookups: int = MAX_CHANNEL_LOOKUPS_PER_WAKE,
 ) -> list[dict]:
     """A copy of the serialized history with every channel name Discord
-    does not show may be shown replaced, while any member has a rule. The
-    input is not mutated."""
-    if blocked_users is None or not blocked_users.has_restrictions:
+    does not show may be shown replaced. It runs whether or not any member
+    has a rule: a saved name the channel no longer has (a renamed channel,
+    a thread title saved by an older bot) is stale either way. Without a
+    loaded list nothing is checked. The input is not mutated."""
+    if blocked_users is None:
         return history
     labels = labels_in(channel_naming_texts(history))
     if not labels:

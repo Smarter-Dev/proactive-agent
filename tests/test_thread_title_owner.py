@@ -27,6 +27,8 @@ from embedded_sample import (
     contains,
     discord_records,
     imported_and_replayed,
+    nias_new_mention,
+    sample_text,
     stored_history,
 )
 from notifications_only_sample import (
@@ -115,10 +117,12 @@ def kais_queued(kind: str) -> NotificationEnvelope:
     )
 
 
-def assert_kai_kept_and_title_gone(text: str, kai_selective: bool) -> None:
+def assert_kai_kept_and_title_gone(
+    text: str, kai_selective: bool, title: str = FORUM_POST_TITLE
+) -> None:
     for line in kais_addressed_lines():
         assert contains(text, line), line
-    assert not contains(text, FORUM_POST_TITLE)
+    assert not contains(text, title)
     assert contains(text, CHANNEL_ID_LABEL)
     if kai_selective:
         for line in WITHHELD:
@@ -297,6 +301,53 @@ async def test_the_title_stays_while_its_owner_allows_everything(placement):
         assert contains(text, f"[#{FORUM_POST_TITLE}] [channel_id={CHANNEL}]")
         for line in kais_addressed_lines():
             assert contains(text, line), line
+
+
+DIGIT_TITLE = "123456789012345678"
+GENERAL_LABEL = f"[#general] [channel_id={CHANNEL}]"
+DIGIT_TITLE_LABEL = f"[#{DIGIT_TITLE}] [channel_id={CHANNEL}]"
+
+
+def saved_under_a_digit_title(sample_file: str) -> str:
+    """The sample, the labels of kai's mention and no-ping reply changed
+    from ``#general`` to the post's all-digit title. Each line keeps its
+    place, so a ledger that matched its text still does."""
+    saved = sample_text(sample_file)
+    assert saved.count(GENERAL_LABEL) == 2
+    return saved.replace(GENERAL_LABEL, DIGIT_TITLE_LABEL)
+
+
+@pytest.mark.parametrize("switch", SWITCHES, ids=SWITCHES)
+@pytest.mark.parametrize("sample_file", VERSIONS.values(), ids=VERSIONS)
+async def test_an_all_digit_title_leaves_once_its_owner_limits_access(
+    sample_file, switch
+):
+    """Nia titled the post ``123456789012345678``. The header's
+    ``[channel_id=…]`` field, not the label's look, says which channel it
+    is, so the label is checked as nia's title. Without a ledger the worker
+    rebuilds kai's notifications from Discord, naming the post as Discord
+    does, so the first wake shows the title in that header instead."""
+    before, after = SWITCHES[switch]
+    guild = Guild(
+        discord_records(),
+        channel={**NIAS_POST, "name": DIGIT_TITLE},
+        listed_channels=[FORUM_CHANNEL],
+    )
+    await guild.redis.set(
+        legacy_history_key(GUILD), saved_under_a_digit_title(sample_file)
+    )
+
+    first, model_inputs, stored = await saved_then_switched(
+        guild, before, after, nias_new_mention()
+    )
+
+    assert contains(first, DIGIT_TITLE)
+    for text in (*model_inputs, *stored):
+        assert_kai_kept_and_title_gone(
+            text, kai_selective=restricts_kai_to_addressed(after), title=DIGIT_TITLE
+        )
+        if sample_file == VERSIONS["with-ledgers"]:
+            assert contains(text, f"[#{CHANNEL}] [channel_id={CHANNEL}]")
 
 
 # A header from a format this worker does not read (its stamp is neither

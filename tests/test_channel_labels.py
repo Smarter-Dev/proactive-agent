@@ -179,10 +179,28 @@ def test_a_name_only_header_gives_the_name_without_an_id():
     assert channel_label(line) == ChannelLabel(2, 2 + len(TITLE), TITLE, None)
 
 
+DIGIT_TITLE = "123456789012345678"
+
+
+@pytest.mark.parametrize(
+    "label",
+    [DIGIT_TITLE, f"general, channel_id={DIGIT_TITLE}", UNCHECKED_CHANNEL_NAME],
+    ids=["all-digit-title", "worker-label", "unchecked-name"],
+)
+def test_a_headers_channel_id_field_names_the_channel_whatever_its_label(label):
+    """The embedded bot's ``[channel_id=…]`` field names the channel, so the
+    whole label before it is a name to check against that id, even when it
+    is all digits or looks like another header's label."""
+    line = f"[#{label}] [channel_id={CHANNEL}] [2026-10-03T12:00:00+00:00, mention] "
+
+    assert channel_label(line) == ChannelLabel(2, 2 + len(label), label, CHANNEL)
+
+
 @pytest.mark.parametrize(
     "line",
     [
         f"[#{CHANNEL}] [12:00 UTC, mention] ",
+        f"[#{CHANNEL}] [channel_id={CHANNEL}] [2026-10-03T12:00:00+00:00, mention] ",
         f"[#{CHANNEL}, channel_id={CHANNEL}] [12:00 UTC, mention] ",
         f"[#{UNCHECKED_CHANNEL_NAME}] [12:00 UTC, mention] ",
         "[12:00 UTC, mode_change] ",
@@ -205,6 +223,16 @@ async def test_a_selective_owners_title_becomes_the_id(line, hidden):
     after = await withheld(history, discord, directed_only_user_ids=[NIA])
 
     assert content(after) == f"{hidden}\n{KAI_LINE}"
+
+
+async def test_an_all_digit_title_beside_a_channel_id_field_becomes_the_id():
+    discord = ChannelsDiscord({CHANNEL: {**NIAS_POST, "name": DIGIT_TITLE}})
+    stamp = "[2026-10-03T12:00:00+00:00, mention] "
+    history = brief(f"[#{DIGIT_TITLE}] [channel_id={CHANNEL}] {stamp}", KAI_LINE)
+
+    after = await withheld(history, discord, directed_only_user_ids=[NIA])
+
+    assert content(after) == f"[#{CHANNEL}] [channel_id={CHANNEL}] {stamp}\n{KAI_LINE}"
 
 
 async def test_an_opted_out_owners_title_becomes_the_id():
@@ -350,11 +378,41 @@ async def test_a_listed_thread_does_not_vouch_for_its_title():
 # -- what is touched ---------------------------------------------------------
 
 
-async def test_without_rules_nothing_is_asked_or_changed():
-    discord = ChannelsDiscord({})
+@pytest.mark.parametrize("line, hidden", NAMING_LINES.values(), ids=NAMING_LINES)
+async def test_without_rules_a_stale_name_becomes_the_id(line, hidden):
+    """A name the channel no longer has is replaced even while nobody has
+    a rule: the channel is now a text channel named general."""
+    discord = ChannelsDiscord({CHANNEL: GENERAL})
+
+    after = await withheld(brief(line), discord)
+
+    assert content(after) == hidden
+
+
+async def test_without_rules_a_threads_current_title_stays():
+    discord = ChannelsDiscord({CHANNEL: NIAS_POST})
     history = brief(NAMING_LINES["channel"][0])
 
     after = await withheld(history, discord)
+
+    assert after == history
+
+
+async def test_without_rules_an_unlisted_name_only_header_is_unchecked():
+    discord = ChannelsDiscord({})
+
+    after = await withheld(
+        brief(f"[#{TITLE}] [2026-10-03T12:00:00+00:00, mention] "), discord
+    )
+
+    assert content(after).startswith(f"[#{UNCHECKED_CHANNEL_NAME}]")
+
+
+async def test_without_a_loaded_list_nothing_is_asked_or_changed():
+    discord = ChannelsDiscord({})
+    history = brief(NAMING_LINES["channel"][0])
+
+    after = await withhold_unshown_channel_names(history, discord, None, guild_id=GUILD)
 
     assert after is history
     assert discord.requests == []

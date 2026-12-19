@@ -10,9 +10,19 @@ again; every model input and the stored history are checked.
 Two variants put kai's mention and no-ping reply in a thread whose title
 ola wrote, and ola is the only member with a rule: the title must never be
 read, while every member's message stays.
+
+A seventh keeps the plain ``[#general]`` headers but saved ola's title as
+the channel's label in the brief's watch heading and in a ``list_channels``
+result. The channel is now a text channel named general, so that label is
+stale: whether ola has opted out or nobody has a rule, it must read as the
+channel's current name or its id after import, save, reload and the idle
+summary.
 """
 
 from __future__ import annotations
+
+import json
+import time
 
 import pytest
 from embedded_sample import (
@@ -32,9 +42,13 @@ from embedded_sample import (
     stored_history,
 )
 from notifications_only_sample import kais_addressed_lines
+from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 from worker_harness import TEXT_CHANNEL, Guild
 
+from proactive_agent.history import DebouncedHistoryWriter, GuildHistoryRepository
+from proactive_agent.idle import IDLE_WINDOW, IdleHistoryCompactor
 from proactive_agent.keys import legacy_history_key
+from proactive_agent.queue import RedisWakeQueue
 
 OLD_NAMED_HEADER = "embedded_guild_history_old_named_header.json"
 OLD_NUMERIC_HEADER = "embedded_guild_history_old_numeric_header.json"
@@ -52,6 +66,7 @@ OWNER_TITLE_SAMPLES = {
         "embedded_guild_history_owner_restricted_title_malformed_ledger.json"
     ),
 }
+OWNER_TITLED_SAVED_LABELS = "embedded_guild_history_owner_titled_saved_labels.json"
 # The headers of kai's mention and no-ping reply, as each variant saved
 # them and as the worker rebuilds them from Discord.
 KAIS_NOTIFICATION_STAMPS = (
@@ -101,6 +116,7 @@ def test_the_variants_are_the_ones_this_test_expects():
     assert set(VARIANT_FACTS) == {
         *OLDER_FORMATS.values(),
         *OWNER_TITLE_SAMPLES.values(),
+        OWNER_TITLED_SAVED_LABELS,
     }
     for facts in VARIANT_FACTS.values():
         assert facts["from"].startswith("embedded_guild_history_mixed")
@@ -112,6 +128,11 @@ def test_the_variants_are_the_ones_this_test_expects():
     for sample_file in OWNER_TITLE_SAMPLES.values():
         assert OLAS_TITLE in sample_text(sample_file)
     assert MULTILINE_QUOTE.replace("\n", "\\n") in sample_text(MULTILINE_PREVIEW)
+    assert SAVED_LABELS_FACTS["title_author_id"] == OLA
+    assert SAVED_LABELS_FACTS["never_read"] == [OLAS_TITLE]
+    for saved_label in SAVED_LABELS_FACTS["saved_labels"].values():
+        assert contains(sample_text(OWNER_TITLED_SAVED_LABELS), saved_label)
+    assert "metadata" in saved_list_return(sample_text(OWNER_TITLED_SAVED_LABELS))
 
 
 def assert_never_read(texts: list[str], words: tuple[str, ...]) -> None:
@@ -225,3 +246,126 @@ async def test_olas_title_leaves_when_ola_opts_out_after_a_save(sample_file):
             stored_history(guild),
         ]
     )
+
+
+# -- ola's title saved as the channel's label --------------------------------
+
+SAVED_LABELS_FACTS = VARIANT_FACTS[OWNER_TITLED_SAVED_LABELS]
+# What the stale label may read as: the channel's current name, or its id.
+CURRENT_LABELS = (TEXT_CHANNEL["name"], CHANNEL)
+LABEL_CHOICES = {"ola-opted-out": OLA_OPTED_OUT, "nobody-restricted": NOBODY_RESTRICTED}
+
+
+def saved_list_return(saved_by_the_bot: str) -> dict:
+    history = json.loads(saved_by_the_bot)
+    return next(
+        part
+        for message in history
+        for part in message["parts"]
+        if part["part_kind"] == "tool-return" and part["tool_name"] == "list_channels"
+    )
+
+
+def without_list_metadata(saved_by_the_bot: str) -> str:
+    """The sample with its ``list_channels`` result as a plain return: the
+    channel read's message metadata it inherited removed."""
+    history = json.loads(saved_by_the_bot)
+    return json.dumps(
+        [
+            {
+                **message,
+                "parts": [
+                    {key: value for key, value in part.items() if key != "metadata"}
+                    if part["part_kind"] == "tool-return"
+                    and part["tool_name"] == "list_channels"
+                    else part
+                    for part in message["parts"]
+                ],
+            }
+            for message in history
+        ]
+    )
+
+
+LIST_FORMS = {
+    "as-saved": sample_text(OWNER_TITLED_SAVED_LABELS),
+    "plain-list-return": without_list_metadata(sample_text(OWNER_TITLED_SAVED_LABELS)),
+}
+
+
+def current_heading(label: str) -> str:
+    return f"WATCH INSTRUCTIONS FOR #{label} (channel_id={CHANNEL}):"
+
+
+def current_list_line(label: str) -> str:
+    return f"- {CHANNEL} \u2014 #{label}"
+
+
+def holds(text: str, line: str) -> bool:
+    """Whether stored JSON holds ``line``, its em dash escaped or not."""
+    return line in text or contains(text, line)
+
+
+def assert_labels_current_and_every_message_kept(texts: list[str]) -> None:
+    for text in texts:
+        assert not contains(text, OLAS_TITLE)
+        assert any(contains(text, current_heading(label)) for label in CURRENT_LABELS)
+        assert any(holds(text, current_list_line(label)) for label in CURRENT_LABELS), (
+            "the list_channels line"
+        )
+        for line in (
+            *EVERY_MEMBERS_LINE,
+            *kais_addressed_lines(),
+            *KAIS_NOTIFICATION_STAMPS,
+        ):
+            assert contains(text, line), line
+
+
+async def idle_summary_input(guild: Guild) -> str:
+    """What the idle sweep sends the summarizer once the guild has been
+    quiet past the idle window, as stored JSON."""
+    repository = GuildHistoryRepository(guild.redis, guild.api)
+    writer = DebouncedHistoryWriter(
+        repository, guild.api, debounce_seconds=0, blocked_users=guild.blocked
+    )
+    summarized: list[list[ModelMessage]] = []
+
+    async def summarize(_guild_id, messages, _warm) -> tuple[str, dict]:
+        summarized.append(list(messages))
+        return "kai and nia talked in a channel", {}
+
+    compactor = IdleHistoryCompactor(
+        guild.redis,
+        RedisWakeQueue(guild.redis, consumer_name="test"),
+        repository,
+        writer,
+        summarize=summarize,
+        api=guild.api,
+        model_id="agent-model",
+        clock=lambda: time.time() + IDLE_WINDOW.total_seconds() + 1,
+        blocked_users=guild.blocked,
+    )
+    outcome = await compactor.sweep_once()
+    await writer.close(timeout=1)
+    assert outcome == {GUILD: "folded"}
+    assert len(summarized) == 1
+    return ModelMessagesTypeAdapter.dump_json(summarized[0]).decode()
+
+
+@pytest.mark.parametrize("list_form", LIST_FORMS.values(), ids=LIST_FORMS)
+@pytest.mark.parametrize("listing", LABEL_CHOICES.values(), ids=LABEL_CHOICES)
+async def test_a_saved_stale_label_reads_as_the_channels_current_label(
+    listing, list_form
+):
+    """The bot saved ola's title as the label of a channel that is now a
+    text channel named general. Imported, saved, reloaded and summarized
+    when idle, under ola's opt-out or no rule at all, the brief's watch
+    heading and the list_channels line name the channel by its current name
+    or id; kai's mention and no-ping reply, and every other message, stay."""
+    guild = Guild(discord_records())
+
+    model_inputs = await imported_and_replayed(guild, list_form, listing=listing)
+    stored = stored_history(guild)
+    summary_input = await idle_summary_input(guild)
+
+    assert_labels_current_and_every_message_kept([*model_inputs, stored, summary_input])

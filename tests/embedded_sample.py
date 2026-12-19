@@ -2,8 +2,9 @@
 
 The files in fixtures/embedded_bot are copied unchanged from smarter-dev
 (selective-bot-privacy, tests/bot/fixtures): the four mixed files from
-commit e0d7e223, unchanged since, and the six variants with their facts
-from commit 1146aadd. The embedded bot wrote the mixed files in one real
+commit e0d7e223, unchanged since, the first six variants from commit
+1146aadd, and the seventh variant with the facts of all seven from commit
+18643c67. The embedded bot wrote the mixed files in one real
 wake (AgentConsumer + KimiAgentRunner, then ProactiveHistoryStore.write_guild)
 under its guild history key; regenerate them there with ``uv run
 --all-groups python -m tests.bot.selective_history_fixture``. Three versions
@@ -14,7 +15,9 @@ to the bot.
 
 The variants (``tests.bot.notification_format_variants`` there) change only
 the notification headers of one mixed file: formats older bots wrote, a
-thread label holding brackets, and a thread whose title ola wrote.
+thread label holding brackets, and a thread whose title ola wrote. The
+seventh keeps the headers and saves ola's title as the channel's label in
+the brief's watch heading and a ``list_channels`` result.
 VARIANT_FACTS says, for each, the file it was made from and what must never
 be read from it.
 """

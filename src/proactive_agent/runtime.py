@@ -917,7 +917,8 @@ class GuildRuntime:
     ) -> None:
         """Replace each saved channel name Discord does not show may be
         shown now (channel_labels): a thread's title whose owner limited
-        access since it was saved, whoever wrote the messages under it.
+        access since it was saved, whoever wrote the messages under it, or
+        a name the channel no longer has, whether or not anyone has a rule.
         Runs after the recheck, whose rebuilt headers name channels by id."""
         if self.blocked_users is None or not self.engine.agent_runner.history:
             return
