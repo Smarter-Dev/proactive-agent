@@ -1,135 +1,58 @@
-"""Channel reads and wake briefs saved without a message ledger, rechecked
-with Discord.
+"""Channel reads and wake briefs saved without a usable ledger, rebuilt
+from what Discord shows now.
 
-A ``channel_history`` or ``lookup_message`` return saved before ledgers
-existed shows each line's author and message id, but not whether the message
-was addressed to the bot. Without that, a selective member's line is
-withheld (``optout_gate.blank_blocked_lines``). While selective rules apply,
-this asks Discord for every message of such a return, bounded per wake, and
-writes a ledger from what Discord says. Discord's answer decides; a message
-it no longer has, or one it will not show, stays withheld. A return that
-needs more lookups than are left, or whose lookups fail, is left as it was.
+Older workers and the embedded bot saved what the model read as plain text
+(saved_text describes both formats). Such text says which messages it came
+from but not whether each was addressed to the bot, and it is the text as it
+was then: a message edited since may say something else, and a line inside
+a message's text can look like the start of another message. So the saved
+text is never taken as proof of anything.
 
-A wake brief (or a ``read_notifications`` return) saved without a ledger is
-treated the same way when one of its mention or reply-to-bot notifications
-comes from a selective member: Discord is asked about every such
-notification of that text, and the ledger records each one as Discord
-describes it. A summary, a notification that names no channel and any other
-notification that names a restricted member are recorded unverified, so
-they stay withheld.
+While selective rules apply, a channel read (``channel_history``,
+``lookup_message``) or a brief (a wake brief, a ``read_notifications``
+return) that names a selective member is rebuilt: each message it names is
+fetched from Discord, and what is shown is that message as Discord shows it
+now, by the author Discord names, with a ledger written from Discord's facts
+(optout_gate then withholds whatever the list hides). A message Discord no
+longer has, will not show, or shows by another author becomes a withheld
+line. Saved text no message accounts for is recorded unverified, so it stays
+withheld under any rule. Lookups are bounded per wake; a text that needs
+more than are left, or whose lookups fail, is left as it was, and the
+fallback in optout_gate withholds it.
+
+A ledger that does not cover its text's lines is treated as missing.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import re
-from dataclasses import dataclass
 
-from proactive_agent.agent import MEMBER_LINE_PREFIX
 from proactive_agent.discord import MESSAGE_UNAVAILABLE_STATUSES, DiscordRESTError
+from proactive_agent.environment import ChannelEnvironment
 from proactive_agent.message_privacy import (
     LedgeredText,
-    MessageFacts,
-    TextSegment,
     ledger_from_metadata,
+    ledger_matches,
     ledger_part_index,
 )
-from proactive_agent.notification_privacy import ADDRESSED_KINDS
-from proactive_agent.optout_gate import (
-    SNOWFLAKE_PATTERN,
-    SUMMARIZING_KINDS,
-    notification_blocks,
+from proactive_agent.optout_gate import LEGACY_NOTIFICATION_WITHHELD
+from proactive_agent.saved_text import (
+    ADDRESSED_KINDS,
+    TRANSCRIPT_LINE_START,
+    SavedMessage,
+    SavedNotification,
+    saved_messages,
+    saved_notifications,
 )
 from proactive_agent.transcript import BLOCKED_LINE
-from proactive_agent.types import ChannelMessage
+from proactive_agent.types import BlockedMessage, ChannelMessage
 
 logger = logging.getLogger(__name__)
 
 MAX_LEGACY_LOOKUPS_PER_WAKE = 50
 RECHECKED_TOOLS = frozenset({"channel_history", "lookup_message"})
 NOTIFICATION_READS = frozenset({"read_notifications"})
-_LINE_MESSAGE_ID_PREFIX = "[id="
-# On a notification's first line, all written by the bot except names: the
-# channel id it was sent in, the sender's metadata, then the id of the
-# message. A name can imitate the metadata only before the real one, so the
-# last match counts.
-_HEADER_CHANNEL = re.compile(r"^\[#[^\]\n]*, channel_id=([0-9]{15,22})\] ")
-_SENT_MESSAGE = re.compile(r" (?:in|with) message id=([0-9]{15,22}) \(sent_at=")
-_SENDER = re.compile(r"\(username [^,\n]*, id ([0-9]{15,22})")
-_REACTOR = re.compile(r"\(id ([0-9]{15,22})\) reacted ")
-_REACTED_MESSAGE = re.compile(r" to your message ([0-9]{15,22})")
-
-
-@dataclass(frozen=True)
-class SavedNotification:
-    """One notification of a saved brief: its kind (None for the brief's
-    own text), its lines, and what its first line says it came from."""
-
-    kind: str | None
-    lines: tuple[str, ...]
-    channel_id: str | None = None
-    message_id: str | None = None
-    author_id: str | None = None
-
-
-def saved_notifications(text: str) -> list[SavedNotification]:
-    """The text split the way withhold_unchecked_notifications reads it."""
-    notifications: list[SavedNotification] = []
-    for kind, lines in notification_blocks(text):
-        if kind not in ADDRESSED_KINDS:
-            notifications.append(SavedNotification(kind, tuple(lines)))
-            continue
-        header = lines[0]
-        channel = _HEADER_CHANNEL.match(header)
-        sent = list(_SENT_MESSAGE.finditer(header))
-        senders = list(_SENDER.finditer(header, 0, sent[-1].start())) if sent else []
-        notifications.append(
-            SavedNotification(
-                kind,
-                tuple(lines),
-                channel_id=channel[1] if channel else None,
-                message_id=sent[-1][1] if sent else None,
-                author_id=senders[-1][1] if senders else None,
-            )
-        )
-    return notifications
-
-
-@dataclass(frozen=True)
-class SavedMessage:
-    """One message's lines in a saved transcript; no ids for other text."""
-
-    text: str
-    author_id: str | None = None
-    message_id: str | None = None
-
-
-def saved_messages(text: str) -> list[SavedMessage]:
-    """The transcript split the way blank_blocked_lines reads it: a member
-    line and its continuation lines are one message, other lines stand
-    alone."""
-    groups: list[SavedMessage] = []
-    for line in text.split("\n"):
-        stripped = line.lstrip()
-        member = MEMBER_LINE_PREFIX.match(stripped)
-        if member is not None:
-            message_id = stripped[len(_LINE_MESSAGE_ID_PREFIX) : stripped.index("]")]
-            groups.append(SavedMessage(line, member[3], message_id))
-            continue
-        starts_line = stripped.startswith(_LINE_MESSAGE_ID_PREFIX)
-        if (
-            groups
-            and groups[-1].author_id is not None
-            and not (starts_line or stripped == BLOCKED_LINE)
-        ):
-            last = groups[-1]
-            groups[-1] = SavedMessage(
-                f"{last.text}\n{line}", last.author_id, last.message_id
-            )
-            continue
-        groups.append(SavedMessage(line))
-    return groups
 
 
 async def recheck_unledgered_reads(
@@ -137,17 +60,17 @@ async def recheck_unledgered_reads(
     discord,
     blocked_users,
     *,
+    guild_id: str,
     max_lookups: int = MAX_LEGACY_LOOKUPS_PER_WAKE,
 ) -> list[dict]:
-    """A copy of the serialized history with a ledger written for each
-    unledgered channel read, wake brief and notifications read Discord
-    could confirm. The input is not mutated.
+    """A copy of the serialized history in which each unledgered channel
+    read, wake brief and notifications read that Discord could account for
+    is rebuilt, with its ledger. The input is not mutated.
     """
     if blocked_users is None or not blocked_users.has_selective_rules:
         return history
-    selective = blocked_users.selective_user_ids
+    rebuilder = _Rebuilder(discord, blocked_users, guild_id, max_lookups)
     channel_of_call = _channels_of_tool_calls(history)
-    lookups_left = max_lookups
     rechecked: list[dict] = []
     for message in history:
         parts = message.get("parts")
@@ -155,43 +78,29 @@ async def recheck_unledgered_reads(
             rechecked.append(message)
             continue
         request_metadata = message.get("metadata")
-        request_ledgered = ledger_part_index(request_metadata) is not None
+        brief_described = _described_part(request_metadata, parts) is not None
         new_parts = []
         for index, part in enumerate(parts):
-            if not request_ledgered and _unledgered_brief(part):
-                ledger, lookups = await _notifications_ledger(
-                    part["content"], discord, blocked_users, lookups_left
-                )
-                lookups_left -= lookups
+            if not brief_described and _unledgered_brief(part):
+                ledger = await rebuilder.notifications(part["content"])
                 if ledger is not None:
                     request_metadata = {
                         **(request_metadata or {}),
                         **ledger.request_metadata(index),
                     }
-                    request_ledgered = True
+                    brief_described = True
+                    part = {**part, "content": ledger.text}
                 new_parts.append(part)
                 continue
             if _unledgered_tool_return(part, NOTIFICATION_READS):
-                ledger, lookups = await _notifications_ledger(
-                    part["content"], discord, blocked_users, lookups_left
-                )
-                lookups_left -= lookups
+                ledger = await rebuilder.notifications(part["content"])
                 new_parts.append(_with_ledger(part, ledger))
                 continue
             channel_id = channel_of_call.get(_tool_call_id(part))
             if channel_id is None or not _unledgered_tool_return(part, RECHECKED_TOOLS):
                 new_parts.append(part)
                 continue
-            groups = saved_messages(part["content"])
-            members = [group for group in groups if group.author_id is not None]
-            if not any(group.author_id in selective for group in members):
-                new_parts.append(part)
-                continue
-            if len(members) > lookups_left:
-                new_parts.append(part)
-                continue
-            lookups_left -= len(members)
-            ledger = await _ledger_from_discord(discord, channel_id, groups)
+            ledger = await rebuilder.transcript(channel_id, part["content"])
             new_parts.append(_with_ledger(part, ledger))
         rebuilt = {**message, "parts": new_parts}
         if request_metadata is not message.get("metadata"):
@@ -200,10 +109,223 @@ async def recheck_unledgered_reads(
     return rechecked
 
 
+class _Rebuilder:
+    """Rebuilds saved texts from Discord within one wake's lookup budget."""
+
+    def __init__(self, discord, blocked_users, guild_id: str, max_lookups: int):
+        self._discord = discord
+        self._selective = blocked_users.selective_user_ids
+        self._guild_id = guild_id
+        self._channel_ids_by_name: dict[str, list[str]] | None = None
+        self._lookups_left = max_lookups
+
+    async def transcript(self, channel_id: str, text: str) -> LedgeredText | None:
+        """The saved transcript rebuilt from Discord; None when it names no
+        selective member, needs more lookups than are left, or Discord
+        could not be asked."""
+        groups = saved_messages(text)
+        if not any(group.author_id in self._selective for group in groups):
+            return None
+        claimed_ids = list(
+            dict.fromkeys(group.message_id for group in groups if group.author_id)
+        )
+        if len(claimed_ids) > self._lookups_left:
+            return None
+        current: dict[str, ChannelMessage | BlockedMessage | None] = {}
+        try:
+            for message_id in claimed_ids:
+                current[message_id] = await self._fetch(channel_id, message_id)
+        except DiscordRESTError as error:
+            logger.warning(
+                "legacy history recheck stopped status=%s", error.status_code
+            )
+            return None
+        environment = ChannelEnvironment(
+            visible=[
+                message
+                for message in current.values()
+                if isinstance(message, ChannelMessage)
+            ],
+            bot_user_id=self._discord.bot_user_id or "",
+        )
+        return LedgeredText.joined(_rebuilt_lines(groups, current, environment))
+
+    async def notifications(self, text: str) -> LedgeredText | None:
+        """The saved brief rebuilt from Discord; None when no mention or
+        reply in it comes from a selective member, when it needs more
+        lookups than are left, or when Discord could not be asked.
+
+        Lines before the first notification are the brief's own and kept.
+        From the first notification on, a mention or reply is replaced by
+        its message as Discord shows it now; anything else (a summary, a
+        recovery, a reaction, the watch instructions) could be or hold
+        another message's text and is recorded unverified.
+        """
+        notifications = saved_notifications(text)
+        addressed = [item for item in notifications if item.kind in ADDRESSED_KINDS]
+        if not any(item.author_id in self._selective for item in addressed):
+            return None
+        askable = [item for item in addressed if _askable(item)]
+        if len(askable) + self._listing_cost(askable) > self._lookups_left:
+            return None
+        pieces: list[LedgeredText] = []
+        past_first_notification = False
+        try:
+            for notification in notifications:
+                past_first_notification |= notification.kind is not None
+                if not past_first_notification:
+                    pieces.append(LedgeredText.plain(notification.text))
+                elif _askable(notification):
+                    pieces.append(await self._rebuilt_notification(notification))
+                else:
+                    pieces.append(LedgeredText.unverified(notification.text))
+        except DiscordRESTError as error:
+            logger.warning("legacy brief recheck stopped status=%s", error.status_code)
+            return None
+        return LedgeredText.joined(pieces)
+
+    async def _rebuilt_notification(
+        self, notification: SavedNotification
+    ) -> LedgeredText:
+        """The notification's message as Discord shows it now, under a
+        header naming the channel and message; the withheld notice when
+        Discord does not show that message by the author the notification
+        names."""
+        channel = await self._resolved_channel(notification)
+        if channel is None:
+            return LedgeredText.plain(LEGACY_NOTIFICATION_WITHHELD)
+        channel_id, channel_label = channel
+        message = await self._fetch(channel_id, notification.message_id)
+        if not _by_author(message, notification.author_id):
+            return LedgeredText.plain(LEGACY_NOTIFICATION_WITHHELD)
+        rendered = ChannelEnvironment(
+            visible=[message], bot_user_id=self._discord.bot_user_id or ""
+        ).render_ledgered([message])
+        header = (
+            f"[#{channel_label}, channel_id={channel_id}] "
+            f"[{notification.stamp}, {notification.kind}] "
+            f"Message id={message.id}, as Discord shows it now:"
+        )
+        return LedgeredText.from_parts(
+            [(f"{header}\n{rendered.text}", (message.privacy_facts(),))]
+        )
+
+    def _listing_cost(self, notifications: list[SavedNotification]) -> int:
+        """One lookup when a notification names its channel only by name
+        and the guild's channel list has not been read this wake."""
+        needs_listing = self._channel_ids_by_name is None and any(
+            item.channel_id is None for item in notifications
+        )
+        return 1 if needs_listing else 0
+
+    async def _resolved_channel(
+        self, notification: SavedNotification
+    ) -> tuple[str, str] | None:
+        """The notification's channel id and the label to show for it; None
+        when its name matches no listed channel (a thread) or more than
+        one."""
+        if notification.channel_id is not None:
+            return notification.channel_id, notification.channel_id
+        if self._channel_ids_by_name is None:
+            self._lookups_left -= 1
+            listing = await self._discord.guild_channels(self._guild_id)
+            self._channel_ids_by_name = _channel_ids_by_name(listing)
+        ids = self._channel_ids_by_name.get(notification.channel, [])
+        if len(ids) != 1:
+            return None
+        return ids[0], notification.channel
+
+    async def _fetch(
+        self, channel_id: str, message_id: str
+    ) -> ChannelMessage | BlockedMessage | None:
+        """The message as Discord shows it now; None when Discord no longer
+        has it or will not show it. Raises DiscordRESTError for any other
+        failure."""
+        self._lookups_left -= 1
+        try:
+            return await self._discord.fetch_message(channel_id, message_id)
+        except DiscordRESTError as error:
+            if error.status_code not in MESSAGE_UNAVAILABLE_STATUSES:
+                raise
+            return None
+
+
+def _channel_ids_by_name(listing: list[dict]) -> dict[str, list[str]]:
+    ids_by_name: dict[str, list[str]] = {}
+    for channel in listing:
+        name = channel.get("name")
+        if isinstance(name, str) and channel.get("id") is not None:
+            ids_by_name.setdefault(name, []).append(str(channel["id"]))
+    return ids_by_name
+
+
+def _rebuilt_lines(
+    groups: list[SavedMessage],
+    current: dict[str, ChannelMessage | BlockedMessage | None],
+    environment: ChannelEnvironment,
+) -> list[LedgeredText]:
+    """Each saved message as Discord shows it now, or BLOCKED_LINE.
+
+    Lines no member line claims are kept plain before the first transcript
+    line (a tool's timestamp, ``(no messages)``) and when blank or already
+    BLOCKED_LINE. After it they may be part of a message whose author could
+    not be read, so they are recorded unverified.
+    """
+    pieces: list[LedgeredText] = []
+    past_first_line = False
+    for group in groups:
+        if group.author_id is not None:
+            past_first_line = True
+            message = current[group.message_id]
+            if _by_author(message, group.author_id):
+                pieces.append(environment.render_ledgered([message]))
+            else:
+                pieces.append(LedgeredText.plain(BLOCKED_LINE))
+            continue
+        stripped = group.text.strip()
+        past_first_line |= TRANSCRIPT_LINE_START.match(stripped) is not None
+        if not past_first_line or stripped in ("", BLOCKED_LINE):
+            pieces.append(LedgeredText.plain(group.text))
+        else:
+            pieces.append(LedgeredText.unverified(group.text))
+    return pieces
+
+
+def _by_author(message: object, author_id: str | None) -> bool:
+    return isinstance(message, ChannelMessage) and message.author_id == author_id
+
+
+def _askable(notification: SavedNotification) -> bool:
+    return (
+        notification.kind in ADDRESSED_KINDS
+        and notification.channel is not None
+        and notification.message_id is not None
+        and notification.author_id is not None
+    )
+
+
 def _with_ledger(part: dict, ledger: LedgeredText | None) -> dict:
     if ledger is None:
         return part
-    return {**part, "metadata": {**(part.get("metadata") or {}), **ledger.metadata()}}
+    return {
+        **part,
+        "content": ledger.text,
+        "metadata": {**(part.get("metadata") or {}), **ledger.metadata()},
+    }
+
+
+def _described_part(metadata: object, parts: list) -> int | None:
+    """The index of the brief a request's ledger describes; None when the
+    ledger is missing, names no text part, or does not cover its lines."""
+    index = ledger_part_index(metadata)
+    if index is None or index >= len(parts) or not isinstance(parts[index], dict):
+        return None
+    content = parts[index].get("content")
+    if not isinstance(content, str):
+        return None
+    if not ledger_matches(content, ledger_from_metadata(metadata)):
+        return None
+    return index
 
 
 def _unledgered_brief(part: object) -> bool:
@@ -214,102 +336,6 @@ def _unledgered_brief(part: object) -> bool:
     )
 
 
-async def _notifications_ledger(
-    text: str, discord, blocked_users, lookups_left: int
-) -> tuple[LedgeredText | None, int]:
-    """The ledger for a saved brief's notifications as Discord now
-    describes them, and the lookups spent. No ledger when no mention or
-    reply comes from a selective member, when the lookups would exceed
-    ``lookups_left``, or when Discord could not be asked."""
-    notifications = saved_notifications(text)
-    addressed = [item for item in notifications if item.kind in ADDRESSED_KINDS]
-    if not any(
-        item.author_id in blocked_users.selective_user_ids for item in addressed
-    ):
-        return None, 0
-    askable = [item for item in addressed if _askable(item)]
-    if len(askable) > lookups_left:
-        return None, 0
-    restricted = blocked_users.restricted_user_ids
-    segments: list[TextSegment] = []
-    lookups = 0
-    for notification in notifications:
-        if not _askable(notification):
-            segments.append(_unconfirmed_segment(notification, restricted))
-            continue
-        lookups += 1
-        try:
-            confirmed = await _confirmed_by_discord(discord, notification)
-        except DiscordRESTError as error:
-            logger.warning("legacy brief recheck stopped status=%s", error.status_code)
-            return None, lookups
-        facts = MessageFacts(notification.message_id, notification.author_id, confirmed)
-        segments.append(TextSegment(len(notification.lines), (facts,)))
-    return LedgeredText(text=text, segments=tuple(segments)), lookups
-
-
-def _askable(notification: SavedNotification) -> bool:
-    return (
-        notification.kind in ADDRESSED_KINDS
-        and notification.channel_id is not None
-        and notification.message_id is not None
-        and notification.author_id is not None
-    )
-
-
-def _unconfirmed_segment(
-    notification: SavedNotification, restricted: frozenset[str]
-) -> TextSegment:
-    """A notification Discord was not asked about: a mention or reply as
-    not addressed, a reaction as its reactor's, a summary unverified, the
-    brief's own text plain, and any other kind unverified when it names a
-    restricted member."""
-    lines = len(notification.lines)
-    if notification.kind is None:
-        return TextSegment(lines, ())
-    if notification.message_id is not None and notification.author_id is not None:
-        facts = MessageFacts(
-            notification.message_id, notification.author_id, addressed=False
-        )
-        return TextSegment(lines, (facts,))
-    header = notification.lines[0]
-    reactor = _REACTOR.search(header)
-    reacted = _REACTED_MESSAGE.search(header, reactor.end()) if reactor else None
-    if notification.kind == "reaction" and reacted is not None:
-        return TextSegment(lines, (MessageFacts(reacted[1], reactor[1], False),))
-    body = "\n".join(notification.lines)
-    names_restricted = any(
-        user_id in restricted for user_id in SNOWFLAKE_PATTERN.findall(body)
-    )
-    if (
-        notification.kind in SUMMARIZING_KINDS
-        or notification.kind in ADDRESSED_KINDS
-        or notification.kind == "reaction"
-        or names_restricted
-    ):
-        return TextSegment(lines, (), unverified=True)
-    return TextSegment(lines, ())
-
-
-async def _confirmed_by_discord(discord, notification: SavedNotification) -> bool:
-    """Whether Discord shows the notification's message as the named
-    author's, addressed to the bot. Raises DiscordRESTError when Discord
-    could not be asked."""
-    try:
-        current = await discord.fetch_message(
-            notification.channel_id, notification.message_id
-        )
-    except DiscordRESTError as error:
-        if error.status_code not in MESSAGE_UNAVAILABLE_STATUSES:
-            raise
-        return False
-    return (
-        isinstance(current, ChannelMessage)
-        and current.author_id == notification.author_id
-        and current.addressed_to_bot
-    )
-
-
 def _tool_call_id(part: object) -> str | None:
     if not isinstance(part, dict):
         return None
@@ -317,13 +343,17 @@ def _tool_call_id(part: object) -> str | None:
 
 
 def _unledgered_tool_return(part: object, tool_names: frozenset[str]) -> bool:
-    return (
+    """A saved return of one of these tools whose ledger is missing or does
+    not cover its lines."""
+    if not (
         isinstance(part, dict)
         and part.get("part_kind") == "tool-return"
         and part.get("tool_name") in tool_names
         and isinstance(part.get("content"), str)
-        and ledger_from_metadata(part.get("metadata")) is None
-    )
+    ):
+        return False
+    segments = ledger_from_metadata(part.get("metadata"))
+    return segments is None or not ledger_matches(part["content"], segments)
 
 
 def _channels_of_tool_calls(history: list[dict]) -> dict[str, str]:
@@ -345,32 +375,3 @@ def _channels_of_tool_calls(history: list[dict]) -> dict[str, str]:
             if isinstance(channel_id, str) and channel_id.isdigit():
                 channels[part.get("tool_call_id")] = channel_id
     return channels
-
-
-async def _ledger_from_discord(
-    discord, channel_id: str, groups: list[SavedMessage]
-) -> LedgeredText | None:
-    """The ledger for these saved lines as Discord now describes each
-    message; None when Discord could not be asked."""
-    parts: list[tuple[str, tuple[MessageFacts, ...]]] = []
-    for group in groups:
-        if group.author_id is None:
-            parts.append((group.text, ()))
-            continue
-        try:
-            current = await discord.fetch_message(channel_id, group.message_id)
-        except DiscordRESTError as error:
-            if error.status_code not in MESSAGE_UNAVAILABLE_STATUSES:
-                logger.warning(
-                    "legacy history recheck stopped status=%s", error.status_code
-                )
-                return None
-            current = None
-        addressed = (
-            isinstance(current, ChannelMessage)
-            and current.author_id == group.author_id
-            and current.addressed_to_bot
-        )
-        facts = MessageFacts(group.message_id, group.author_id, addressed)
-        parts.append((group.text, (facts,)))
-    return LedgeredText.from_parts(parts)

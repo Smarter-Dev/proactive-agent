@@ -49,6 +49,7 @@ from proactive_agent.keys import (
 from proactive_agent.legacy_recheck import recheck_unledgered_reads
 from proactive_agent.message_privacy import LedgeredText
 from proactive_agent.notification_privacy import (
+    REBUILT_PER_MESSAGE_KINDS,
     CheckedNotification,
     check_notifications,
     render_checked_notifications,
@@ -867,12 +868,17 @@ class GuildRuntime:
         """Drop notifications whose body names a blocked user's id.
 
         The producer stops emitting them; this is the backstop for anything
-        queued before the user was blocked.
+        queued before the user was blocked. A recovery is kept: its messages
+        are rebuilt one at a time (notification_privacy), so only the blocked
+        member's go.
         """
         if self.blocked_users is None:
             return list(notifications)
         kept = []
         for notification in notifications:
+            if notification.kind in REBUILT_PER_MESSAGE_KINDS:
+                kept.append(notification)
+                continue
             ids = SNOWFLAKE_PATTERN.findall(notification.body)
             if any(self.blocked_users.is_blocked(user_id) for user_id in ids):
                 continue
@@ -892,22 +898,31 @@ class GuildRuntime:
         )
 
     async def _recheck_unledgered_history(self) -> None:
-        """Ask Discord about channel reads saved without a message ledger,
-        so a selective member's mentions and replies in them stay. Runs
-        before the scrub, which withholds whatever stays unconfirmed."""
+        """Rebuild channel reads and briefs saved without a usable ledger
+        from what Discord shows now (legacy_recheck), so a selective
+        member's mentions and replies in them stay. Runs before the scrub,
+        which withholds whatever stays unconfirmed."""
         if self.blocked_users is None or not self.engine.agent_runner.history:
             return
         dumped = json.loads(
             ModelMessagesTypeAdapter.dump_json(self.engine.agent_runner.history)
         )
         rechecked = await recheck_unledgered_reads(
-            dumped, self.discord, self.blocked_users
+            dumped, self.discord, self.blocked_users, guild_id=self.guild_id
         )
-        if rechecked != dumped:
-            # Metadata only: the text the model saw is unchanged.
-            self.engine.agent_runner.history = list(
-                ModelMessagesTypeAdapter.validate_python(rechecked)
-            )
+        if rechecked == dumped:
+            return
+        # A rebuilt text edits a past turn, and Claude thinking signed after
+        # it no longer matches its prefix; drop those blocks with it.
+        first_edit = next(
+            index
+            for index, (before, after) in enumerate(zip(dumped, rechecked, strict=True))
+            if before != after
+        )
+        self.engine.agent_runner.history = strip_claude_thinking(
+            list(ModelMessagesTypeAdapter.validate_python(rechecked)),
+            start=first_edit,
+        )
 
     def _scrub_runner_history(self) -> None:
         """Blank opted-out members in the history the model is about to see.

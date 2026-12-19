@@ -27,6 +27,12 @@ from proactive_agent.message_privacy import (
     ledger_part_index,
     segment_hidden,
 )
+from proactive_agent.saved_text import (
+    ADDRESSED_KINDS,
+    TRANSCRIPT_LINE_START,
+    SavedNotification,
+    saved_notifications,
+)
 from proactive_agent.transcript import BLOCKED_LINE
 
 MENTION_PATTERN = re.compile(r"<@!?([0-9]{15,22})>")
@@ -34,17 +40,25 @@ MENTION_PATTERN = re.compile(r"<@!?([0-9]{15,22})>")
 # ``<:username>`` and has nothing to match.
 MEMBER_TAG_PATTERN = re.compile(r"<([0-9]{1,22}):([^<>\n]{1,64})>")
 SNOWFLAKE_PATTERN = re.compile(r"(?<![0-9])([0-9]{15,22})(?![0-9])")
-_LINE_MESSAGE_ID = re.compile(r"^\[id=([0-9]+)\]")
-# A notification line as the brief renders it: ``[#channel] [HH:MM UTC,
-# kind] body`` (the channel part is absent for a notification with none).
-NOTIFICATION_HEADER = re.compile(r"^(?:\[#[^\]\n]*\] )?\[\d{2}:\d{2} UTC, (\w+)\] ")
-# The block of watch instructions that follows a full brief's notifications.
-INSTRUCTIONS_HEADING = "YOUR WATCH INSTRUCTIONS BY CHANNEL:"
 # Kinds whose body was written from members' messages without saying which.
 SUMMARIZING_KINDS = frozenset({"watcher_summary", "new_messages", "recovery"})
 LEGACY_NOTIFICATION_WITHHELD = (
     "[notification withheld: saved before messages were checked against "
     "members' privacy settings]"
+)
+# What follows a withheld message or notification in a text saved without
+# a ledger: a line inside the withheld text can look like the start of the
+# next one, so nothing after it can be told apart from it.
+LEGACY_REMAINDER_WITHHELD = (
+    "[the rest of this saved text was withheld: which member wrote it "
+    "could not be checked]"
+)
+# Tools whose result is free text written from several members' messages
+# (agent.skim_messages): without a ledger, nothing says whose.
+SUMMARIZING_TOOLS = frozenset({"skim_messages"})
+LEGACY_SUMMARY_WITHHELD = (
+    "[summary withheld: saved before the messages it was written from were "
+    "checked against members' privacy settings]"
 )
 # The memory fields the web returns as free text (blob and its sections).
 _MEMORY_TEXT_FIELDS = ("content", "behavior", "personality", "facts")
@@ -86,36 +100,42 @@ def names_blocked_user(text: str, blocked_users) -> bool:
 
 
 def blank_blocked_lines(text: str, blocked_users) -> str:
-    """A transcript-bearing text with opted-out members removed.
+    """A transcript-bearing text saved without a ledger, with opted-out
+    members removed.
 
-    A line render_transcript_line wrote for a blocked author becomes
-    BLOCKED_LINE, and the continuation lines of that message (content holding
-    newlines) go with it, up to the next transcript line. Every other
-    appearance of a blocked id is scrubbed.
+    The first transcript line (either saved format) whose message the list
+    hides becomes BLOCKED_LINE, and everything after it is withheld behind
+    LEGACY_REMAINDER_WITHHELD: its message may run on over several lines,
+    and one of them may look like another member's line. Under any rule, a
+    line that starts like a transcript line but whose author cannot be read
+    is withheld the same way. Blocked ids are scrubbed from the lines kept.
     """
     if blocked_users is None:
         return text
+    lines = text.split("\n")
     kept: list[str] = []
-    in_blocked_message = False
-    for line in text.split("\n"):
-        stripped = line.lstrip()
-        member = MEMBER_LINE_PREFIX.match(stripped)
-        if member is not None:
-            message_id = _LINE_MESSAGE_ID.match(stripped)[1]
-            # Nothing saved with an unledgered line says it was addressed to
-            # the bot, so a selective member's line is withheld.
-            in_blocked_message = blocked_users.hides_message(
-                member[3], message_id, addressed=False
-            )
-            if in_blocked_message:
-                kept.append(BLOCKED_LINE)
-                continue
-        elif stripped.startswith("[id=") or stripped == BLOCKED_LINE:
-            in_blocked_message = False
-        elif in_blocked_message:
-            continue
+    for position, line in enumerate(lines):
+        if _transcript_line_withheld(line.lstrip(), blocked_users):
+            kept.append(BLOCKED_LINE)
+            if position + 1 < len(lines):
+                kept.append(LEGACY_REMAINDER_WITHHELD)
+            break
         kept.append(scrub_blocked_ids(line, blocked_users))
     return "\n".join(kept)
+
+
+def _transcript_line_withheld(line: str, blocked_users) -> bool:
+    """Whether the list hides the message this saved line starts. Nothing
+    saved with it says it was addressed to the bot, so a selective member's
+    line counts as not addressed."""
+    member = MEMBER_LINE_PREFIX.match(line)
+    if member is not None:
+        return blocked_users.hides_message(
+            member["author_id"], member["message_id"], addressed=False
+        )
+    return (
+        blocked_users.has_restrictions and TRANSCRIPT_LINE_START.match(line) is not None
+    )
 
 
 def filter_ledgered_text(
@@ -149,47 +169,46 @@ def filter_ledgered_text(
 
 
 def withhold_unchecked_notifications(text: str, blocked_users) -> str:
-    """A text saved without a ledger with every notification it cannot
-    vouch for replaced by LEGACY_NOTIFICATION_WITHHELD, while any member
-    has a privacy rule.
+    """A text saved without a ledger, cut at the first notification it
+    cannot vouch for, while any member has a privacy rule.
 
-    A notification runs from its header line to the next header, the watch
-    instructions, or the end of the text. A summarizing kind is withheld
-    whole: nothing saved says whose messages it was written from. Any other
-    kind is withheld when it carries a restricted member's id: nothing saved
-    shows the message was addressed to the bot (legacy_recheck confirms such
-    a mention with Discord before this runs, when it can). The notice line
-    is no header, so withholding again changes nothing.
+    A notification (saved_text.saved_notifications, either saved format)
+    runs from its header line to the next header, the watch instructions,
+    or the end of the text. The first one that cannot be vouched for
+    becomes LEGACY_NOTIFICATION_WITHHELD, and everything after it is
+    withheld behind LEGACY_REMAINDER_WITHHELD: its quoted text may hold a
+    line that looks like the next notification's header. A summarizing kind
+    cannot be vouched for, since nothing saved says whose messages it was
+    written from; neither can a mention or reply whose author cannot be
+    read, nor any kind that carries a restricted member's id, since nothing
+    saved shows the message was addressed to the bot (legacy_recheck
+    confirms such a mention with Discord before this runs, when it can).
+    Neither notice is a header, so withholding again changes nothing.
     """
     if blocked_users is None or not blocked_users.has_restrictions:
         return text
     restricted = blocked_users.restricted_user_ids
+    notifications = saved_notifications(text)
     kept: list[str] = []
-    for kind, lines in notification_blocks(text):
-        body = "\n".join(lines)
-        names_restricted = any(
-            user_id in restricted for user_id in SNOWFLAKE_PATTERN.findall(body)
-        )
-        if kind is not None and (kind in SUMMARIZING_KINDS or names_restricted):
+    for position, notification in enumerate(notifications):
+        if notification.kind is not None and not _vouched_for(notification, restricted):
             kept.append(LEGACY_NOTIFICATION_WITHHELD)
-        else:
-            kept.extend(lines)
+            if position + 1 < len(notifications):
+                kept.append(LEGACY_REMAINDER_WITHHELD)
+            break
+        kept.extend(notification.lines)
     return "\n".join(kept)
 
 
-def notification_blocks(text: str) -> list[tuple[str | None, list[str]]]:
-    """The text's lines grouped as (kind, lines): one group per
-    notification, and None for lines that belong to no notification."""
-    blocks: list[tuple[str | None, list[str]]] = []
-    for line in text.split("\n"):
-        header = NOTIFICATION_HEADER.match(line)
-        if header is not None:
-            blocks.append((header[1], [line]))
-        elif line == INSTRUCTIONS_HEADING or not blocks:
-            blocks.append((None, [line]))
-        else:
-            blocks[-1][1].append(line)
-    return blocks
+def _vouched_for(notification: SavedNotification, restricted: frozenset[str]) -> bool:
+    if notification.kind in SUMMARIZING_KINDS:
+        return False
+    if notification.kind in ADDRESSED_KINDS and notification.author_id is None:
+        return False
+    return not any(
+        user_id in restricted
+        for user_id in SNOWFLAKE_PATTERN.findall(notification.text)
+    )
 
 
 def _scrub_unledgered_text(text: str, blocked_users) -> str:
@@ -216,8 +235,9 @@ def scrub_history(history: list[dict], blocked_users) -> list[dict]:
 
     A part with a ``message_privacy`` ledger (a tool return's own metadata,
     or a brief's on its model request) is filtered message by message and
-    its ledger updated to match. Any other user-prompt or tool-return string
-    content goes through blank_blocked_lines. Everything else is kept as
+    its ledger updated to match. An unledgered summary tool's result is
+    withheld whole while any rule applies. Any other user-prompt or
+    tool-return string content goes through blank_blocked_lines. Everything else is kept as
     is. The input is not mutated.
     """
     if blocked_users is None:
@@ -266,12 +286,25 @@ def _scrub_message(message: dict, blocked_users) -> dict:
             ):
                 part = {**part, "metadata": _without_ledger(part["metadata"])}
         new_parts.append(
-            {**part, "content": _scrub_content(part.get("content"), blocked_users)}
+            {**part, "content": _scrubbed_unledgered_content(part, blocked_users)}
         )
     scrubbed = {**message, "parts": new_parts}
     if "metadata" in message:
         scrubbed["metadata"] = request_metadata
     return scrubbed
+
+
+def _scrubbed_unledgered_content(part: dict, blocked_users):
+    """The content of a part with no ledger that describes it. A summary
+    tool's result is withheld whole under any rule: it names none of the
+    members it was written from."""
+    if (
+        part.get("part_kind") == "tool-return"
+        and part.get("tool_name") in SUMMARIZING_TOOLS
+        and blocked_users.has_restrictions
+    ):
+        return LEGACY_SUMMARY_WITHHELD
+    return _scrub_content(part.get("content"), blocked_users)
 
 
 def _filtered_by_ledger(

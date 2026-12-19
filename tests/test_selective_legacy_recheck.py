@@ -12,6 +12,7 @@ from __future__ import annotations
 import httpx
 from selective_fixture import (
     ALLOWED_TEXTS,
+    GUILD,
     HIDDEN_TEXTS,
     KAI,
     MENTION,
@@ -28,7 +29,7 @@ from selective_fixture import (
 
 from proactive_agent.legacy_recheck import recheck_unledgered_reads
 from proactive_agent.message_privacy import ledger_from_metadata
-from proactive_agent.optout_gate import scrub_history
+from proactive_agent.optout_gate import LEGACY_REMAINDER_WITHHELD, scrub_history
 
 
 async def recheck(stored, blocked, server=None, **kwargs):
@@ -36,7 +37,9 @@ async def recheck(stored, blocked, server=None, **kwargs):
     discord = server.client(blocked)
     await discord.identify()
     server.requests.clear()
-    checked = await recheck_unledgered_reads(stored, discord, blocked, **kwargs)
+    checked = await recheck_unledgered_reads(
+        stored, discord, blocked, guild_id=GUILD, **kwargs
+    )
     await discord.close()
     return checked, server
 
@@ -92,7 +95,9 @@ async def test_a_return_needing_more_lookups_than_allowed_stays_withheld():
     assert server.requests == []
     for text in ALLOWED_TEXTS:
         assert text not in content
-    assert NIA_TEXT in content
+    # Unchecked, a line after kai's first may be part of kai's message.
+    assert NIA_TEXT not in content
+    assert LEGACY_REMAINDER_WITHHELD in content
 
 
 async def test_a_discord_failure_leaves_the_return_withheld():
@@ -109,7 +114,8 @@ async def test_a_discord_failure_leaves_the_return_withheld():
 
     for text in ALLOWED_TEXTS:
         assert text not in content
-    assert NIA_TEXT in content
+    assert NIA_TEXT not in content
+    assert LEGACY_REMAINDER_WITHHELD in content
 
 
 async def test_without_selective_rules_discord_is_not_asked():

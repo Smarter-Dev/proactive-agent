@@ -45,6 +45,7 @@ from proactive_agent.environment import (
 )
 from proactive_agent.errors import exception_trace
 from proactive_agent.message_privacy import LedgeredText
+from proactive_agent.transcript import ISO_STAMP
 from proactive_agent.types import ProposedReaction, ProposedResponse
 from proactive_agent.usage_meter import UsageMeter, current_meter, metered, request_dict
 
@@ -1165,10 +1166,13 @@ PRIVACY_MODEL_TIMEOUT_SECONDS = 120
 
 # The prefix render_transcript_line writes for a member's message:
 # `[id=<msg>] [BOT] <TAG>·<display> (uid=<author>)( (reply to id=<msg>))?: `
+# The embedded bot wrote the same prefix led by an ISO stamp,
+# `[2026-12-18T10:01:00Z] `, so a history it saved reads the same way.
 # The display may not contain ": ", so a pre-uid line whose text happens to
 # hold " (uid=N): " never matches.
 MEMBER_LINE_PREFIX = re.compile(
-    r"^\[id=[0-9]+\] (\[BOT\] )?[A-Z]+·((?:(?!: )[^\n])*?) \(uid=([0-9]{1,22})\)"
+    rf"^(?:\[{ISO_STAMP}\] )?\[id=(?P<message_id>[0-9]+)\] (?P<bot>\[BOT\] )?"
+    r"[A-Z]+·(?P<display>(?:(?!: )[^\n])*?) \(uid=(?P<author_id>[0-9]{1,22})\)"
     r"(?: \(reply to id=[0-9]+\))?: "
 )
 

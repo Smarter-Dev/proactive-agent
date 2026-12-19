@@ -18,6 +18,7 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    TextPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
@@ -126,6 +127,16 @@ def without_reply_previews(records: dict[str, dict]) -> dict[str, dict]:
     }
 
 
+# The guild's channel list: the fixture channel, and another of the same
+# name, as Discord lists it (threads are not listed).
+GUILD_CHANNELS = [
+    {"id": CHANNEL, "name": "general", "type": 0, "guild_id": GUILD},
+    {"id": "820000000000000001", "name": "random", "type": 0, "guild_id": GUILD},
+    {"id": "820000000000000002", "name": "twins", "type": 0, "guild_id": GUILD},
+    {"id": "820000000000000003", "name": "twins", "type": 0, "guild_id": GUILD},
+]
+
+
 class FakeDiscordServer:
     """A Discord REST stand-in serving the fixture, counting each request."""
 
@@ -141,6 +152,8 @@ class FakeDiscordServer:
             return httpx.Response(200, json=_author(BOT))
         if path == f"/api/v10/guilds/{GUILD}/roles":
             return httpx.Response(200, json=[])
+        if path == f"/api/v10/guilds/{GUILD}/channels":
+            return httpx.Response(200, json=GUILD_CHANNELS)
         if path == prefix:
             newest_first = sorted(self.records.values(), key=lambda r: r["id"])[::-1]
             before = request.url.params.get("before")
@@ -214,6 +227,26 @@ async def stored_channel_read(blocked, *, ledgered: bool = True) -> list[dict]:
                     metadata=transcript.metadata() if ledgered else None,
                 )
             ]
+        ),
+    ]
+    return json.loads(ModelMessagesTypeAdapter.dump_json(history))
+
+
+def stored_skim(summary: str, metadata: dict | None) -> list[dict]:
+    """A saved wake whose skim_messages result is ``summary``: free text
+    written from several members' messages, naming none of their ids."""
+    history = [
+        ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "skim_messages",
+                    {"channel_id": CHANNEL, "around_message_id": MENTION},
+                    "c1",
+                )
+            ]
+        ),
+        ModelRequest(
+            parts=[ToolReturnPart("skim_messages", summary, "c1", metadata=metadata)]
         ),
     ]
     return json.loads(ModelMessagesTypeAdapter.dump_json(history))
@@ -323,3 +356,172 @@ LEGACY_NO_PING = (
     f"[#general, channel_id={CHANNEL}] [10:04 UTC, reply_to_bot] {NO_PING_BODY}"
 )
 LEGACY_MODE = "[#general] [10:40 UTC, mode_change] Monitoring mode changed to active."
+
+
+# -- the embedded bot's saved formats ----------------------------------------
+# Written as smarter-dev main (5c0072f8) renders them: render_transcript_line
+# leads each line with an ISO stamp, render_notifications heads each
+# notification with ``[#channel name] [ISO stamp, kind]`` and no channel id,
+# and with_attachments describes each file.
+
+EMBEDDED_ATTACHMENT = (
+    f"[attachment: {ASIDE_FILE}, application/pdf, 120 KB, url=https://cdn.test/x]"
+)
+
+
+def embedded_stamp(minute: int) -> str:
+    return f"2026-12-18T10:{minute:02d}:00Z"
+
+
+def embedded_line(
+    message_id: str,
+    minute: int,
+    speaker: str,
+    content: str,
+    *,
+    reply_to: str | None = None,
+) -> str:
+    """One line as the embedded bot's render_transcript_line writes it."""
+    tags = {KAI: "A", BOT: "B", NIA: "C"}
+    names = {KAI: "kai_rs", BOT: "smarter", NIA: "nia"}
+    bot_marker = "[BOT] " if speaker == BOT else ""
+    reply_marker = f" (reply to id={reply_to})" if reply_to else ""
+    return (
+        f"[{embedded_stamp(minute)}] [id={message_id}] {bot_marker}"
+        f"{tags[speaker]}·{names[speaker]} (uid={speaker}){reply_marker}: {content}"
+    )
+
+
+EMBEDDED_TRANSCRIPT = "\n".join(
+    [
+        embedded_line(ASIDE, 1, KAI, f"{ASIDE_TEXT} {EMBEDDED_ATTACHMENT}"),
+        embedded_line(MENTION, 2, KAI, MENTION_TEXT),
+        embedded_line(BOT_ANSWER, 3, BOT, BOT_ANSWER_TEXT),
+        embedded_line(NO_PING_REPLY, 4, KAI, NO_PING_TEXT, reply_to=BOT_ANSWER),
+        embedded_line(NIA_QUESTION, 5, NIA, NIA_TEXT),
+        embedded_line(REPLY_TO_NIA, 6, KAI, REPLY_TO_NIA_TEXT, reply_to=NIA_QUESTION),
+        embedded_line(FOLLOW_UP, 7, KAI, FOLLOW_UP_TEXT),
+    ]
+)
+
+
+def embedded_notification(
+    minute: int, kind: str, body: str, *, channel: str = "general"
+) -> str:
+    """One notification as the embedded bot's render_notifications writes
+    it."""
+    return f"[#{channel}] [{embedded_stamp(minute)}, {kind}] {body}"
+
+
+EMBEDDED_MENTION = embedded_notification(2, "mention", MENTION_BODY)
+EMBEDDED_NO_PING = embedded_notification(
+    4,
+    "reply_to_bot",
+    f"kai_rs (username kai_rs, id {KAI}) replied to your message "
+    f'id={BOT_ANSWER} (sent_at=2026-12-18T10:03:00Z, "{BOT_ANSWER_TEXT}") '
+    f"with message id={NO_PING_REPLY} (sent_at=2026-12-18T10:04:00Z):\n"
+    f"> {NO_PING_TEXT}",
+)
+EMBEDDED_SUMMARY = embedded_notification(
+    30,
+    "watcher_summary",
+    f"Watcher summary: {ASIDE_SUMMARY_TEXT} (relevant message ids: {ASIDE})",
+)
+EMBEDDED_RECOVERY = embedded_notification(
+    20,
+    "recovery",
+    "\n".join(
+        [
+            "The bot restarted; 2 messages arrived while it was down:",
+            f"- kai_rs (username kai_rs, id {KAI}) sent message id={ASIDE} "
+            f"(sent_at={embedded_stamp(1)}):",
+            f"  > {ASIDE_TEXT} {EMBEDDED_ATTACHMENT}",
+            f"- kai_rs (username kai_rs, id {KAI}) sent message id={FOLLOW_UP} "
+            f"(sent_at={embedded_stamp(7)}):",
+            f"  > {FOLLOW_UP_TEXT}",
+        ]
+    ),
+)
+
+
+def embedded_brief(*notifications: str) -> str:
+    """A wake brief as the embedded bot's build_wake_brief writes it."""
+    return "\n".join(
+        [
+            "NOTIFICATIONS since your last wake (oldest first):",
+            f"Most recent notification: {embedded_stamp(30)} (approximate "
+            "current time; delivery may be delayed).",
+            *notifications,
+            "",
+            "YOUR WATCH INSTRUCTIONS BY CHANNEL:",
+            f"WATCH INSTRUCTIONS FOR #general (channel_id={CHANNEL}):",
+            "- none set",
+        ]
+    )
+
+
+def embedded_history(
+    brief: str,
+    transcript: str = EMBEDDED_TRANSCRIPT,
+    *,
+    brief_metadata: dict | None = None,
+    read_metadata: dict | None = None,
+) -> list[dict]:
+    """A wake the embedded bot saved: its brief, one channel read and an
+    answer, with the given (missing or malformed) ledgers."""
+    history = [
+        ModelRequest(parts=[UserPromptPart(brief)], metadata=brief_metadata),
+        ModelResponse(
+            parts=[ToolCallPart("channel_history", {"channel_id": CHANNEL}, "e1")]
+        ),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    "channel_history", transcript, "e1", metadata=read_metadata
+                )
+            ]
+        ),
+        ModelResponse(parts=[TextPart("answered kai")]),
+    ]
+    return json.loads(ModelMessagesTypeAdapter.dump_json(history))
+
+
+# Ledgers a saved part may carry that describe nothing usable.
+MALFORMED_LEDGERS = {
+    "missing": None,
+    "not-a-ledger": {"message_privacy": "not a ledger"},
+    "wrong-line-count": {
+        "message_privacy": {
+            "part": 0,
+            "segments": [{"lines": 1, "messages": []}],
+        }
+    },
+    "bad-facts": {
+        "message_privacy": {
+            "part": 0,
+            "segments": [{"lines": 400, "messages": [{"id": 5}]}],
+        }
+    },
+}
+
+
+def _recovered(author: str, message_id: str, minute: int, content: str) -> str:
+    names = {KAI: "kai_rs", NIA: "nia"}
+    return (
+        f"- {names[author]} (username {names[author]}, id {author}) sent message "
+        f"id={message_id} (sent_at={embedded_stamp(minute)}):\n  > {content}"
+    )
+
+
+# A restart recovery queued before nia opted out: it names nia, and holds
+# kai's aside, mention and no-ping reply.
+RECOVERED_IDS = (ASIDE, MENTION, NO_PING_REPLY, NIA_QUESTION)
+RECOVERY_NAMING_NIA = "\n".join(
+    [
+        "The bot restarted; 4 messages arrived while it was down:",
+        _recovered(KAI, ASIDE, 1, f"{ASIDE_TEXT} {EMBEDDED_ATTACHMENT}"),
+        _recovered(KAI, MENTION, 2, MENTION_TEXT),
+        _recovered(KAI, NO_PING_REPLY, 4, NO_PING_TEXT),
+        _recovered(NIA, NIA_QUESTION, 5, NIA_TEXT),
+    ]
+)

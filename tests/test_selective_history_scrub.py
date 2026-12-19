@@ -30,12 +30,18 @@ from selective_fixture import (
     legacy_brief,
     privacy_list,
     stored_channel_read,
+    stored_skim,
     switch_list,
     tool_return,
 )
 
 from proactive_agent.message_privacy import ledger_from_metadata, ledger_matches
-from proactive_agent.optout_gate import LEGACY_NOTIFICATION_WITHHELD, scrub_history
+from proactive_agent.optout_gate import (
+    LEGACY_NOTIFICATION_WITHHELD,
+    LEGACY_REMAINDER_WITHHELD,
+    LEGACY_SUMMARY_WITHHELD,
+    scrub_history,
+)
 
 
 def assert_only_allowed(text: str) -> None:
@@ -141,7 +147,9 @@ async def test_an_unledgered_read_withholds_every_line_of_a_selective_member():
 
     for text in (*ALLOWED_TEXTS, *HIDDEN_TEXTS):
         assert text not in content, text
-    assert NIA_TEXT in content
+    # Any line after kai's first may be part of kai's message.
+    assert NIA_TEXT not in content
+    assert LEGACY_REMAINDER_WITHHELD in content
 
 
 async def test_a_ledger_that_does_not_match_its_text_is_read_as_unledgered():
@@ -155,7 +163,7 @@ async def test_a_ledger_that_does_not_match_its_text_is_read_as_unledgered():
 
     for text in (*ALLOWED_TEXTS, *HIDDEN_TEXTS):
         assert text not in content, text
-    assert NIA_TEXT in content
+    assert LEGACY_REMAINDER_WITHHELD in content
 
 
 async def test_without_selective_rules_an_unledgered_read_is_unchanged():
@@ -165,32 +173,79 @@ async def test_without_selective_rules_an_unledgered_read_is_unchanged():
     assert scrub_history(stored, blocked) == stored
 
 
+async def test_an_unledgered_skim_summary_is_withheld_once_any_rule_applies():
+    """The summary names no ids, so nothing in its text says whose messages
+    it was written from."""
+    blocked, _ = await privacy_list(directed_only_user_ids=[KAI])
+
+    scrubbed = scrub_history(stored_skim(ASIDE_SUMMARY_TEXT, None), blocked)
+
+    assert tool_return(scrubbed)["content"] == LEGACY_SUMMARY_WITHHELD
+
+
+async def test_a_skim_summary_whose_ledger_does_not_match_is_withheld():
+    blocked, _ = await privacy_list(directed_only_user_ids=[KAI])
+    mismatched = {
+        "message_privacy": {
+            "segments": [
+                {
+                    "lines": 3,
+                    "messages": [{"id": MENTION, "author_id": KAI, "addressed": True}],
+                }
+            ]
+        }
+    }
+
+    scrubbed = scrub_history(stored_skim(ASIDE_SUMMARY_TEXT, mismatched), blocked)
+
+    part = tool_return(scrubbed)
+    assert part["content"] == LEGACY_SUMMARY_WITHHELD
+    assert ledger_from_metadata(part["metadata"]) is None
+
+
+async def test_without_rules_an_unledgered_skim_summary_is_kept():
+    blocked, _ = await privacy_list()
+    stored = stored_skim(ASIDE_SUMMARY_TEXT, None)
+
+    assert scrub_history(stored, blocked) == stored
+
+
+async def test_withholding_a_skim_summary_is_stable_across_saves():
+    blocked, _ = await privacy_list(directed_only_user_ids=[KAI])
+    once = scrub_history(stored_skim(ASIDE_SUMMARY_TEXT, None), blocked)
+
+    assert scrub_history(once, blocked) == once
+
+
 # -- briefs saved before ledgers ----------------------------------------------
 
 
 async def test_a_legacy_summary_is_withheld_once_any_rule_applies():
     blocked, _ = await privacy_list(directed_only_user_ids=[KAI])
 
-    scrubbed = scrub_history(legacy_brief(LEGACY_SUMMARY, LEGACY_MODE), blocked)
+    scrubbed = scrub_history(legacy_brief(LEGACY_MODE, LEGACY_SUMMARY), blocked)
 
     text = brief_text(scrubbed)
     assert ASIDE_SUMMARY_TEXT not in text
     assert LEGACY_NOTIFICATION_WITHHELD in text
     assert "Monitoring mode changed to active." in text
-    assert "YOUR WATCH INSTRUCTIONS BY CHANNEL:" in text
+    # The summary's text may run on with a line that looks like a heading.
+    assert "YOUR WATCH INSTRUCTIONS BY CHANNEL:" not in text
+    assert LEGACY_REMAINDER_WITHHELD in text
 
 
 async def test_a_legacy_notification_naming_a_restricted_member_is_withheld():
-    """Nothing saved shows it was addressed; its whole body goes, every
-    line of it."""
+    """Nothing saved shows it was addressed; its whole body goes, and every
+    line after it, since any of them may be part of its quote."""
     blocked, _ = await privacy_list(directed_only_user_ids=[KAI])
 
-    scrubbed = scrub_history(legacy_brief(LEGACY_MENTION, LEGACY_NIA_MENTION), blocked)
+    scrubbed = scrub_history(legacy_brief(LEGACY_NIA_MENTION, LEGACY_MENTION), blocked)
 
     text = brief_text(scrubbed)
-    assert MENTION_TEXT not in text
     assert NIA_TEXT in text
     assert "> second line" in text
+    assert MENTION_TEXT not in text
+    assert "YOUR WATCH INSTRUCTIONS BY CHANNEL:" not in text
 
 
 async def test_legacy_notifications_read_as_saved_without_rules():

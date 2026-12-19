@@ -29,8 +29,11 @@ from selective_fixture import (
     MENTION_TEXT,
     NIA,
     NIA_QUESTION,
+    NIA_TEXT,
     NO_PING_REPLY,
     NO_PING_TEXT,
+    RECOVERED_IDS,
+    RECOVERY_NAMING_NIA,
     REPLY_TO_NIA,
     SUMMARY_TEXT,
     FakeDiscordServer,
@@ -408,6 +411,22 @@ async def test_a_recovery_is_rebuilt_from_what_discord_shows():
         NO_PING_REPLY,
         NIA_QUESTION,
     }
+
+
+async def test_a_recovery_naming_a_newly_blocked_member_keeps_the_others():
+    """Queued before nia opted out: nia's message goes, kai's allowed ones
+    stay."""
+    blocked, _ = await privacy_list(user_ids=[NIA], directed_only_user_ids=[KAI])
+    recovery = envelope("recovery", RECOVERY_NAMING_NIA, RECOVERED_IDS, wakes=False)
+
+    [checked], _ = await check(blocked, [recovery])
+
+    text = checked.body.text
+    assert MENTION_TEXT in text
+    assert NO_PING_TEXT in text
+    for hidden in (*HIDDEN_TEXTS, NIA_TEXT, NIA):
+        assert hidden not in text
+    assert checked.body.message_ids() == {MENTION, NO_PING_REPLY}
 
 
 async def test_a_recovery_with_nothing_left_to_show_is_dropped():

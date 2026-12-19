@@ -159,6 +159,14 @@ class LedgeredText:
         )
 
     @classmethod
+    def joined(cls, pieces: list[LedgeredText]) -> LedgeredText:
+        """The texts on consecutive lines, each keeping its segments."""
+        return cls(
+            text="\n".join(piece.text for piece in pieces),
+            segments=tuple(segment for piece in pieces for segment in piece.segments),
+        )
+
+    @classmethod
     def unverified(cls, text: str) -> LedgeredText:
         """A text written from members' messages nobody checked."""
         return cls(

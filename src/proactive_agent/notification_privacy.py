@@ -37,6 +37,7 @@ from proactive_agent.discord import MESSAGE_UNAVAILABLE_STATUSES, DiscordRESTErr
 from proactive_agent.environment import ChannelEnvironment
 from proactive_agent.message_privacy import LedgeredText, MessageFacts, message_hidden
 from proactive_agent.optout_gate import names_blocked_user, scrub_blocked_ids
+from proactive_agent.saved_text import ADDRESSED_KINDS
 from proactive_agent.types import BlockedMessage, ChannelMessage
 
 logger = logging.getLogger(__name__)
@@ -45,8 +46,10 @@ logger = logging.getLogger(__name__)
 MAX_NOTIFICATION_LOOKUPS = 100
 # Discord's page size for a channel read.
 CHANNEL_WINDOW = 100
-ADDRESSED_KINDS = frozenset({"mention", "reply_to_bot"})
 SUMMARY_KINDS = frozenset({"watcher_summary", "new_messages"})
+# Kinds whose body is rebuilt one message at a time from Discord, so a
+# blocked member's id in the body withholds only that member's messages.
+REBUILT_PER_MESSAGE_KINDS = frozenset({"recovery"})
 WITHHELD_SUMMARY = (
     "A summary of channel activity was withheld: the messages it was written "
     "from could not all be checked against members' privacy choices."
@@ -93,7 +96,9 @@ class _NotificationChecker:
         return self.blocked_users is not None and self.blocked_users.has_restrictions
 
     async def check(self, envelope: NotificationEnvelope) -> CheckedNotification | None:
-        if names_blocked_user(envelope.body, self.blocked_users):
+        if envelope.kind not in REBUILT_PER_MESSAGE_KINDS and names_blocked_user(
+            envelope.body, self.blocked_users
+        ):
             # Backstop for anything queued before a member opted out.
             return None
         if envelope.kind in ADDRESSED_KINDS:
