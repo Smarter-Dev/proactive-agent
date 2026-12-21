@@ -18,11 +18,11 @@ class Settings(BaseSettings):
 
     redis_url: str = "redis://localhost:6379/0"
     api_base_url: str = "http://localhost:8000/api"
-    # Claude Opus 5.5 and Haiku 5.5 on the direct Anthropic key since
+    # Opus and Haiku 5.5 have used the direct Anthropic key since
     # 2026-10-17 (smarter-dev #199); production sets PROACTIVE_AGENT_MODEL in
     # the smarter-dev ConfigMap too. The summarizer was OpenRouter's retired
     # GPT-5.6 Luna, which nothing overrode.
-    proactive_agent_model: str = "claude-opus-5-5"
+    proactive_agent_model: str = "claude-opus-5-6"
     proactive_skim_model: str = "z-ai/glm-5.3-flash"
     proactive_web_summarizer_model: str = "claude-haiku-5-5"
     # The Google account is unfunded, and Claude is covered by API credits, so
@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     # the one catalogue Gemini while images go to Claude. Image generation
     # stays Gemini (Claude has no image output).
     proactive_web_summarizer_fallback_model: str = "claude-sonnet-5-5"
-    proactive_handler_model: str = "claude-opus-5-5"
+    proactive_handler_model: str = "claude-opus-5-6"
     proactive_image_reviewer_model: str = "claude-haiku-5-5"
     proactive_media_reader_model: str = "gemini-3.5-flash-lite"
     proactive_media_reader_image_model: str = "claude-haiku-5-5"

@@ -39,7 +39,7 @@ from proactive_agent.idle import IdleHistoryCompactor
 from proactive_agent.parity import ProactiveDeps
 from proactive_agent.queue import RedisWakeQueue, StreamNotification, WakeBatch
 
-AGENT = "claude-opus-5-5"
+AGENT = "claude-opus-5-6"
 SUMMARIZER = "claude-haiku-5-5"
 FIRST = RequestUsage(input_tokens=120_000, output_tokens=40, cache_read_tokens=100_000)
 SECOND = RequestUsage(input_tokens=121_000, output_tokens=60, cache_write_tokens=900)

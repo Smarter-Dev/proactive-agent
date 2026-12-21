@@ -53,7 +53,7 @@ from proactive_agent.types import ChannelMessage
 GUILD = "900000000000000001"
 CHANNEL = "900000000000000002"
 BOT = "900000000000000099"
-AGENT_MODEL = os.getenv("PROACTIVE_AGENT_MODEL", "claude-opus-5-5")
+AGENT_MODEL = os.getenv("PROACTIVE_AGENT_MODEL", "claude-opus-5-6")
 JUDGE_MODEL = os.getenv("EVAL_JUDGE_MODEL", "claude-haiku-5-5")
 REVIEWER_MODEL = os.getenv("PROACTIVE_IMAGE_REVIEWER_MODEL", "claude-haiku-5-5")
 SUMMARIZER_MODEL = os.getenv("PROACTIVE_WEB_SUMMARIZER_MODEL", "claude-haiku-5-5")

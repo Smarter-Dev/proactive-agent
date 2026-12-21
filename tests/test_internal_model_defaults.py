@@ -33,7 +33,7 @@ def _keys(monkeypatch) -> None:
 
 def test_defaults_are_claude_except_what_claude_cannot_do() -> None:
     s = Settings(_env_file=None)
-    assert s.proactive_handler_model == "claude-opus-5-5"
+    assert s.proactive_handler_model == "claude-opus-5-6"
     assert s.proactive_image_reviewer_model == "claude-haiku-5-5"
     # Audio: Claude cannot hear it.
     assert s.proactive_media_reader_model == "gemini-3.5-flash-lite"
@@ -53,7 +53,7 @@ def test_default_models_route_to_their_providers(monkeypatch) -> None:
 
 def test_thinking_settings_follow_the_provider(monkeypatch) -> None:
     _keys(monkeypatch)
-    claude = _thinking_settings(build_model("claude-opus-5-5"), "MEDIUM")
+    claude = _thinking_settings(build_model("claude-opus-5-6"), "MEDIUM")
     assert claude["anthropic_thinking"] == {"type": "adaptive"}
     assert claude["anthropic_effort"] == "medium"
     assert "budget_tokens" not in str(claude)
@@ -66,7 +66,7 @@ def test_thinking_settings_keep_effort_on_openai_dialect_models() -> None:
     assert _thinking_settings(model, "LOW")["openai_reasoning_effort"] == "low"
 
 
-def _capturing_claude(sent: list[dict]) -> AnthropicModel:
+def _capturing_claude(monkeypatch, sent: list[dict]) -> AnthropicModel:
     def handler(request: httpx.Request) -> httpx.Response:
         sent.append(json.loads(request.content))
         return httpx.Response(
@@ -78,9 +78,12 @@ def _capturing_claude(sent: list[dict]) -> AnthropicModel:
         max_retries=0,
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
-    return AnthropicModel(
-        "claude-opus-5-5", provider=AnthropicProvider(anthropic_client=client)
+    _keys(monkeypatch)
+    monkeypatch.setattr(
+        "proactive_agent.models.AnthropicProvider",
+        lambda **kwargs: AnthropicProvider(anthropic_client=client),
     )
+    return build_model("claude-opus-5-6")
 
 
 def _schema_properties(node) -> set[str]:
@@ -98,13 +101,19 @@ def _schema_properties(node) -> set[str]:
 
 
 @pytest.mark.anyio
-async def test_claude_handler_author_request_keeps_the_settings_fields() -> None:
+async def test_claude_handler_author_request_keeps_the_settings_fields(
+    monkeypatch,
+) -> None:
     sent: list[dict] = []
-    author = HandlerAuthor(api=None, model=_capturing_claude(sent), discord=None)
+    author = HandlerAuthor(
+        api=None, model=_capturing_claude(monkeypatch, sent), discord=None
+    )
     with pytest.raises(ModelHTTPError):
         await author._author.run("make a daily digest")
     assert sent, "no request captured"
     assert sent[0]["thinking"] == {"type": "adaptive"}
+    assert sent[0]["output_config"]["effort"] == "medium"
+    assert "speed" not in sent[0]
     props = _schema_properties(sent[0])
     for field in (
         "interval_seconds",
@@ -124,7 +133,7 @@ def test_handler_settings_round_trip_without_unset_fields() -> None:
 
 def test_claude_handler_agents_get_extra_output_retries(monkeypatch) -> None:
     _keys(monkeypatch)
-    model = build_model("claude-opus-5-5")
+    model = build_model("claude-opus-5-6")
     author = HandlerAuthor(api=None, model=model, discord=None)
     assert author._author._max_output_retries == 3
     assert author._judge._max_output_retries == 3

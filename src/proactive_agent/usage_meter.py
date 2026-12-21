@@ -26,6 +26,8 @@ from pydantic_ai.models import Model, infer_model
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.wrapper import WrapperModel
 
+from proactive_agent.models import SchemaEnforcementFailed
+
 _TOKENS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
 
 
@@ -104,7 +106,7 @@ class MeteredModel(WrapperModel):
         self.meter = meter
         self.metered_id = model_id
 
-    def _record(self, response: ModelResponse | None) -> None:
+    def _record(self, response: ModelResponse | SchemaEnforcementFailed | None) -> None:
         if response is None:
             return
         tokens = request_dict(response.usage)
@@ -112,9 +114,13 @@ class MeteredModel(WrapperModel):
             self.meter.add(self.metered_id, tokens)
 
     async def request(self, messages, model_settings, model_request_parameters):
-        response = await self.wrapped.request(
-            messages, model_settings, model_request_parameters
-        )
+        try:
+            response = await self.wrapped.request(
+                messages, model_settings, model_request_parameters
+            )
+        except SchemaEnforcementFailed as exc:
+            self._record(exc)
+            raise
         self._record(response)
         return response
 
