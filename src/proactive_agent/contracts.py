@@ -164,3 +164,17 @@ class BlockedUsersList(BaseModel):
     # Members who switched from addressed-only back to all messages: their
     # ordinary messages written before the time stay hidden.
     all_from: dict[Snowflake, AwareDatetime] = Field(default_factory=dict)
+
+
+# /api/proactive-wakes/v1: discovery never contains the note.
+class DueWake(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: UUID
+    guild_id: str = Field(pattern=r"^[0-9]{1,20}$")
+    channel_id: str = Field(pattern=r"^[0-9]{1,20}$")
+
+
+class ScheduledWake(DueWake):
+    due_at: AwareDatetime
+    note: str = Field(min_length=1, max_length=500)
+    attempts: int = Field(ge=0, le=3)

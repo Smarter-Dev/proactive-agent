@@ -63,6 +63,26 @@ repository before deploying this worker. Keep the bot in `embedded` mode until
 the worker is ready; a running worker cannot acquire a guild unless the bot has
 marked that guild `external` in Redis.
 
+## Scheduled wakes
+
+Deploy the smarter-dev web API and migration `98d453bc21ae` first. The
+worker polls `POST /api/proactive-wakes/v1/due` on startup and every 15
+seconds. A 404 leaves message wakes running normally. The complete wire
+contract is in smarter-dev's `contracts/proactive/v1/scheduled-wakes.md`.
+
+The agent can list, schedule and cancel one-shot follow-ups. A note is
+agent-written server memory, up to 500 characters, never a copy of a member's
+message. The limit is 20 uncompleted wakes per guild, up to 31 days ahead.
+The worker takes the same ownership, privacy and guild lease as a message
+wake. It leaves message streams alone. A disabled source channel or a
+withheld note ends the reminder without a model call.
+
+Postgres holds the schedule through downtime. An interrupted ten-minute
+claim can be reclaimed, up to three attempts. Each retry gets a warning,
+the same action checkpoint ID and its own usage report. Acknowledging
+after execution permits a retry if the process dies mid-wake. Treat prior
+external actions as possible even if completion was never recorded.
+
 ## Runtime contract
 
 - The Discord bot is the sole Gateway consumer and owns watcher cadence.

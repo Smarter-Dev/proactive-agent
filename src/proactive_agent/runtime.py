@@ -61,6 +61,7 @@ from proactive_agent.notification_privacy import (
 )
 from proactive_agent.optout_gate import (
     SNOWFLAKE_PATTERN,
+    names_blocked_user,
     scrub_blocked_ids,
     scrub_history,
     scrub_memory,
@@ -76,6 +77,7 @@ from proactive_agent.recipes import (
     render_recipe_block,
 )
 from proactive_agent.response_fitting import split_for_discord
+from proactive_agent.scheduled import wake_brief
 from proactive_agent.types import ActivationResult
 
 logger = logging.getLogger(__name__)
@@ -371,6 +373,9 @@ def _wake_report(
             :_WAKE_REPORT_ID_LIMIT
         ],
     }
+    if batch.scheduled:
+        report["triggers"] = ["scheduled"]
+        report["channel_ids"] = [batch.scheduled.channel_id]
     if result is not None:
         details = result.details or {}
         report["tool_calls"] = dict(
@@ -450,7 +455,10 @@ class GuildRuntime:
     channel_names_read: asyncio.Task | None = None
 
     async def process(self, batch: WakeBatch) -> ActivationResult:
-        if batch.guild_id != self.guild_id:
+        scheduled = batch.scheduled
+        if batch.guild_id != self.guild_id or (
+            scheduled and scheduled.guild_id != self.guild_id
+        ):
             raise ValueError("wake batch crossed guild runtime boundary")
         self._read_channel_names_when_due()
         await self._sync_with_store()
@@ -519,8 +527,11 @@ class GuildRuntime:
         await admit_posts(
             [item.envelope.channel_id for item in batch.waking]
             + [envelope.channel_id for envelope in notifications]
+            + ([scheduled.channel_id] if scheduled else [])
         )
-        if not enabled_channels:
+        if not enabled_channels or (
+            scheduled and scheduled.channel_id not in enabled_channels
+        ):
             return ActivationResult(
                 responses=[],
                 input_tokens=0,
@@ -666,7 +677,7 @@ class GuildRuntime:
                 mode=mode,
                 minutes=max(0, minutes),
                 created_at=datetime.now(UTC),
-                trace_id=batch.waking[0].envelope.trace_id,
+                trace_id=batch.trace_id,
             )
             await self.redis.xadd(
                 control_stream_key(), {"payload": command.model_dump_json()}
@@ -676,6 +687,10 @@ class GuildRuntime:
             return "Monitoring mode set to passive."
 
         async def drain_notifications() -> str | LedgeredText:
+            if scheduled:
+                # No consumer-group batch to attach them to. Message wakes
+                # must keep their own entries and acknowledgement.
+                return "New notifications will arrive in a separate wake."
             arrived, dropped = await self.queue.drain_midrun(batch)
             checked = await self._checked_notifications(
                 self._without_blocked(arrived), fetched_channels
@@ -723,6 +738,17 @@ class GuildRuntime:
                 **kwargs,
             )
 
+        # A block-list refresh may have raced the application claim.
+        if scheduled and names_blocked_user(scheduled.note, self.blocked_users):
+            return ActivationResult(
+                responses=[],
+                input_tokens=0,
+                output_tokens=0,
+                cache_read_tokens=0,
+                model_id=self.engine.agent_model_id,
+                details={"agent": {"note": "scheduled reminder withheld"}},
+            )
+
         self.engine.deps_factory = deps_factory
         self.engine.agent_runner.on_compacted = self._save_compacted
         try:
@@ -734,6 +760,9 @@ class GuildRuntime:
                 channel_envs=channel_envs,
                 brief_preamble=changes_preamble,
                 full_brief_preamble=whole_preamble,
+                scheduled_brief=wake_brief(scheduled, datetime.now(UTC))
+                if scheduled
+                else "",
             )
         except BaseException:
             await self._record_failed_usage(batch)
@@ -1482,7 +1511,6 @@ class GuildRuntime:
         channel_name: str,
         body: str,
     ) -> NotificationEnvelope:
-        first = batch.waking[0].envelope
         return NotificationEnvelope(
             schema_version=1,
             notification_id=uuid4(),
@@ -1494,9 +1522,9 @@ class GuildRuntime:
             body=body,
             message_ids=(),
             wakes=False,
-            passive=first.passive,
+            passive=batch.waking[0].envelope.passive if batch.waking else False,
             watcher_usage={},
-            trace_id=first.trace_id,
+            trace_id=batch.trace_id,
         )
 
 

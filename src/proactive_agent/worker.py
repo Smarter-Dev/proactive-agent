@@ -8,9 +8,10 @@ import time
 
 from pydantic_ai.exceptions import ModelHTTPError
 
+from proactive_agent.contracts import DueWake
 from proactive_agent.errors import exception_trace, exception_type_name
 from proactive_agent.history import HistoryUnavailableError
-from proactive_agent.queue import LANES, ReadyRecord
+from proactive_agent.queue import LANES, ReadyRecord, WakeBatch
 
 logger = logging.getLogger(__name__)
 UNAVAILABLE_RETRY_DELAYS = (30, 60, 120)
@@ -39,8 +40,11 @@ class ProactiveWorker:
         max_attempts: int = 5,
         services: tuple = (),
         blocked_users=None,
+        scheduled_api=None,
     ):
         self._queue = queue
+        self._scheduled_api = scheduled_api
+        self._scheduled_guilds: set[str] = set()
         # Long-running side loops (privacy purges, ...) with run(stop).
         self._services = tuple(services)
         # No wake runs until this process has loaded the blocked-users list
@@ -59,6 +63,8 @@ class ProactiveWorker:
             asyncio.create_task(self._supervise(service, stop))
             for service in self._services
         ]
+        if self._scheduled_api is not None:
+            services.append(asyncio.create_task(self._scheduled_loop(stop)))
         try:
             await self._run_wakes(stop)
         finally:
@@ -127,6 +133,80 @@ class ProactiveWorker:
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
 
+    async def _scheduled_loop(self, stop: asyncio.Event) -> None:
+        # Independent of a blocking stream read or a continuous message backlog.
+        while not stop.is_set():
+            try:
+                if not await self._wait_enforcing(stop):
+                    return
+                after = ""
+                while not stop.is_set():
+                    due = await self._scheduled_api.due_wakes(after)
+                    if not due or due[-1].guild_id <= after or stop.is_set():
+                        break
+                    after = due[-1].guild_id
+                    by_guild: dict[str, list[DueWake]] = {}
+                    for row in due:
+                        by_guild.setdefault(row.guild_id, []).append(row)
+                    for guild_id, rows in by_guild.items():
+                        if guild_id in self._scheduled_guilds:
+                            continue
+                        self._scheduled_guilds.add(guild_id)
+                        task = asyncio.create_task(
+                            self._run_scheduled(guild_id, rows, stop)
+                        )
+                        self._tasks.add(task)
+                        task.add_done_callback(self._tasks.discard)
+            except Exception as error:
+                logger.warning(
+                    "scheduled wake poll failed type=%s", exception_type_name(error)
+                )
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=15)
+            except TimeoutError:
+                pass
+
+    async def _run_scheduled(
+        self, guild_id: str, rows: list[DueWake], stop: asyncio.Event
+    ) -> None:
+        try:
+            for due in rows:
+                async with self._semaphore:
+                    if stop.is_set() or (
+                        self._blocked_users is not None
+                        and not self._blocked_users.enforcing
+                    ):
+                        return
+                    # The same atomic ownership and purge fences as message
+                    # wakes. A busy guild stays due for the next poll.
+                    lease = await self._queue.acquire_lease(guild_id)
+                    if lease is None:
+                        return
+                    async with lease:
+                        wake = await self._scheduled_api.claim_wake(due)
+                        if wake is None:
+                            continue
+                        if not await lease.renew():
+                            return
+                        batch = WakeBatch(
+                            guild_id=guild_id,
+                            wake_id=str(wake.id),
+                            ready_ids=[],
+                            waking=[],
+                            pending=[],
+                            dropped=0,
+                            scheduled=wake,
+                        )
+                        await self._run_batch(guild_id, batch, lease)
+        except Exception as error:
+            logger.error(
+                "scheduled wake failed guild=%s type=%s",
+                guild_id,
+                exception_type_name(error),
+            )
+        finally:
+            self._scheduled_guilds.discard(guild_id)
+
     async def _trim_dead_letters(self) -> None:
         try:
             dropped = await self._queue.trim_dead_letters()
@@ -191,6 +271,8 @@ class ProactiveWorker:
         renew_task = asyncio.create_task(self._renew_lease(lease))
         process_task = None
         runtime = None
+        scheduled = batch.scheduled if isinstance(batch, WakeBatch) else None
+        processed = False
         started = time.monotonic()
         try:
             runtime = await self._runtimes.get(guild_id)
@@ -206,7 +288,11 @@ class ProactiveWorker:
                 # Discord/API work before another replica takes over.
                 await renew_task
             await process_task
-            await self._queue.acknowledge(batch)
+            processed = True
+            if scheduled:
+                await self._scheduled_api.finish_wake(scheduled, success=True)
+            else:
+                await self._queue.acknowledge(batch)
             # The only line a healthy wake writes. Without it an idle
             # agent and a dead one leave identical logs.
             logger.info(
@@ -219,8 +305,8 @@ class ProactiveWorker:
             )
         except HistoryUnavailableError:
             # A purge left the guild's v1 history tombstoned and will be
-            # retried. Defer like a cold start: no attempt counted, no
-            # dead letter; the records stay pending and are reclaimed.
+            # retried. Leave Redis records pending. A scheduled claim
+            # becomes eligible again after its database lease expires.
             logger.warning(
                 "proactive guild wake deferred, history unavailable guild=%s wake=%s",
                 guild_id,
@@ -235,6 +321,13 @@ class ProactiveWorker:
                 batch.wake_id,
                 exception_trace(error),
             )
+            if scheduled:
+                # The API retires attempt three without retaining the note.
+                # Earlier attempts (including crashes) recover at lease expiry.
+                # If only the acknowledgement failed, retry that same
+                # idempotent completion instead of reporting a false failure.
+                await self._scheduled_api.finish_wake(scheduled, success=processed)
+                return
             detail = exception_type_name(error)
             unavailable = isinstance(error, UnavailableRetriesExhausted)
             dead_lettered = await self._queue.record_failure(
