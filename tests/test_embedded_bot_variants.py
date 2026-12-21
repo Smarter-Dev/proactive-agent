@@ -22,7 +22,7 @@ summary.
 from __future__ import annotations
 
 import json
-import time
+from types import SimpleNamespace
 
 import pytest
 from embedded_sample import (
@@ -45,8 +45,12 @@ from notifications_only_sample import kais_addressed_lines
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 from worker_harness import TEXT_CHANNEL, Guild
 
-from proactive_agent.history import DebouncedHistoryWriter, GuildHistoryRepository
-from proactive_agent.idle import IDLE_WINDOW, IdleHistoryCompactor
+from proactive_agent.history import (
+    DebouncedHistoryWriter,
+    GuildHistoryRepository,
+    oldest_verbatim_at,
+)
+from proactive_agent.idle import AGE_FOLD_AT, IDLE_WINDOW, IdleHistoryCompactor
 from proactive_agent.keys import legacy_history_key
 from proactive_agent.queue import RedisWakeQueue
 
@@ -321,7 +325,7 @@ def assert_labels_current_and_every_message_kept(texts: list[str]) -> None:
             assert contains(text, line), line
 
 
-async def idle_summary_input(guild: Guild) -> str:
+async def idle_summary_input(guild: Guild, sweep_at: float, expected: str) -> str:
     """What the idle sweep sends the summarizer once the guild has been
     quiet past the idle window, as stored JSON."""
     repository = GuildHistoryRepository(guild.redis, guild.api)
@@ -342,20 +346,25 @@ async def idle_summary_input(guild: Guild) -> str:
         summarize=summarize,
         api=guild.api,
         model_id="agent-model",
-        clock=lambda: time.time() + IDLE_WINDOW.total_seconds() + 1,
+        clock=lambda: sweep_at,
         blocked_users=guild.blocked,
     )
     outcome = await compactor.sweep_once()
     await writer.close(timeout=1)
-    assert outcome == {GUILD: "folded"}
+    assert outcome == {GUILD: expected}
     assert len(summarized) == 1
     return ModelMessagesTypeAdapter.dump_json(summarized[0]).decode()
 
 
 @pytest.mark.parametrize("list_form", LIST_FORMS.values(), ids=LIST_FORMS)
 @pytest.mark.parametrize("listing", LABEL_CHOICES.values(), ids=LABEL_CHOICES)
+@pytest.mark.parametrize(
+    ("delay", "expected"),
+    [(IDLE_WINDOW, "folded"), (AGE_FOLD_AT, "folded (aged)")],
+    ids=["idle", "aged"],
+)
 async def test_a_saved_stale_label_reads_as_the_channels_current_label(
-    listing, list_form
+    listing, list_form, delay, expected, monkeypatch
 ):
     """The bot saved ola's title as the label of a channel that is now a
     text channel named general. Imported, saved, reloaded and summarized
@@ -364,8 +373,17 @@ async def test_a_saved_stale_label_reads_as_the_channels_current_label(
     or id; kai's mention and no-ping reply, and every other message, stay."""
     guild = Guild(discord_records())
 
+    # Anchor both the replay writes and the sweep to the fixture. Otherwise
+    # the age deadline takes over the idle case a day after recording it.
+    saved_at = oldest_verbatim_at(json.loads(list_form))
+    assert saved_at is not None
+    monkeypatch.setattr(
+        "proactive_agent.history.time", SimpleNamespace(time=lambda: saved_at)
+    )
     model_inputs = await imported_and_replayed(guild, list_form, listing=listing)
     stored = stored_history(guild)
-    summary_input = await idle_summary_input(guild)
+    summary_input = await idle_summary_input(
+        guild, saved_at + delay.total_seconds() + 1, expected
+    )
 
     assert_labels_current_and_every_message_kept([*model_inputs, stored, summary_input])
