@@ -77,7 +77,10 @@ class _Opus56Model(_ClaudeModel):
         # Provider-specific settings and raw body overrides take precedence
         # over the profile, even when it says thinking is always on.
         settings = dict(settings or {})
-        settings["anthropic_thinking"] = {"type": "adaptive"}
+        settings["anthropic_thinking"] = {
+            **(settings.get("anthropic_thinking") or {}),
+            "type": "adaptive",
+        }
         settings.pop("anthropic_speed", None)
         # Pydantic AI maps a named thinking level to effort itself.
         effort = settings.get("anthropic_effort")
@@ -122,7 +125,7 @@ def build_model(model_id: str) -> Model:
         # Offer structured output tools on auto for every Claude model.
         overrides = AnthropicModelProfile(supports_forced_tool_choice=False)
         model_cls = _ClaudeModel
-        if model_id == "claude-opus-5-6":
+        if model_id.startswith("claude-opus-5-6"):
             # Pydantic AI 2.57 treats 5.6 as generic Opus 5. It already
             # disallows sampling and budget thinking and supports adaptive.
             overrides.update(

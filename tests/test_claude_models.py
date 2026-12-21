@@ -35,6 +35,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile, merge_profile
 
 from proactive_agent import models
 from proactive_agent.agent import (
@@ -224,6 +225,53 @@ async def test_structured_output_is_cached_and_never_forces_a_tool(
         "cache_read_tokens": 2_000,
         "cache_write_tokens": 3_000,
     }
+
+
+@pytest.mark.parametrize("structured", [False, True])
+async def test_opus_55_keeps_its_original_profile_and_request(
+    monkeypatch, no_keys, structured
+) -> None:
+    monkeypatch.setenv("KMSVP8", encode_credential("k"))
+    model_id = "claude-opus-5-5"
+    reply = text_reply('{"keep":[]}' if structured else "ok")
+    server = serve(monkeypatch, reply, reply)
+    # Reproduce the pre-migration builder independently of the 5.6 override.
+    provider = server.provider()
+    original = AnthropicModel(
+        model_id,
+        provider=provider,
+        profile=merge_profile(
+            provider.model_profile(model_id),
+            ModelProfile(supports_forced_tool_choice=False),
+        ),
+        settings=models.ANTHROPIC_CACHE_SETTINGS,
+    )
+    current = models.build_model(model_id)
+    assert current.profile == original.profile
+    for model in (original, current):
+        await Agent(model, output_type=Decisions if structured else str).run("brief")
+
+    before, after = server.requests
+    assert after == before
+    assert "thinking" not in after
+    assert "effort" not in after.get("output_config", {})
+
+
+async def test_opus_56_snapshot_keeps_thinking_options(monkeypatch, no_keys) -> None:
+    monkeypatch.setenv("KMSVP8", encode_credential("k"))
+    server = serve(monkeypatch, text_reply("ok"))
+    model = models.build_model("claude-opus-5-6-20261221")
+    await Agent(model).run(
+        "brief",
+        model_settings={
+            "anthropic_thinking": {"type": "adaptive", "display": "omitted"}
+        },
+    )
+
+    (body,) = server.requests
+    assert body["model"] == "claude-opus-5-6-20261221"
+    assert body["thinking"] == {"type": "adaptive", "display": "omitted"}
+    assert body["output_config"]["effort"] == "medium"
 
 
 async def test_opus_56_profile_and_request_overrides(monkeypatch, no_keys) -> None:
