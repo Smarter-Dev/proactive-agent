@@ -50,11 +50,12 @@ from opaque env vars holding v1-encoded values (phase 2 of the key obfuscation):
 for the other opaque names; the plain legacy names such as `ANTHROPIC_API_KEY` are
 no longer read. For local dev and evals, set `PROACTIVE_ALLOW_PLAIN_CREDENTIALS=1`
 to accept plain values under the opaque names. With that, any `claude-*` model id (for example
-`PROACTIVE_AGENT_MODEL=claude-opus-5-5`) calls Anthropic directly with it,
+`PROACTIVE_AGENT_MODEL=claude-opus-5-6`) calls Anthropic directly with it,
 with 1-hour prompt caching on the tools, system prompt and newest message.
-The defaults are `claude-opus-5-5` for the agent and `claude-haiku-5-5` for
-the web summarizer, which caches only its system prompt since each page is
-read once. OpenRouter's `anthropic/*` ids are refused at startup. Production model calls use
+The agent and handler default to `claude-opus-5-6` with adaptive thinking and
+medium effort. Opus 5.6 requires 30-day data retention. The web summarizer
+defaults to `claude-haiku-5-5` and caches only its system prompt since each
+page is read once. OpenRouter's `anthropic/*` ids are refused at startup. Production model calls use
 those direct provider credentials; LiteLLM remains a local-development option.
 
 Deploy the additive application migration and REST endpoints from the bot

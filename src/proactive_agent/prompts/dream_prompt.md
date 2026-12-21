@@ -124,7 +124,7 @@ reason in `personality_reason`. A personality change without a reason is
 refused.
 
 **Facts** (`facts`, at most [[facts_limit]] characters) is what is simply true, as short
-lines: about you ("I run on Claude Opus 5.5"), your setup or this server ("#help
+lines: about you ("I run on Claude Opus 5.6"), your setup or this server ("#help
 is for questions only"), and what the owner or an admin decided or corrected
 ("<101:kai> said ..."). Not how you feel about people (that is memory), not how
 to act (behavior), not who you are (personality). A fact is durable: it never

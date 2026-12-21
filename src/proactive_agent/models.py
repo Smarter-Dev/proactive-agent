@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import os
 
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.models import Model
 from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
-from pydantic_ai.profiles import ModelProfile, merge_profile
+from pydantic_ai.profiles import merge_profile
+from pydantic_ai.profiles.anthropic import AnthropicModelProfile
 from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.google import GoogleProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.openrouter import OpenRouterProvider
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.usage import RequestUsage
 
 from proactive_agent.credentials import get_credential, require_credential
 
@@ -42,26 +45,54 @@ def anthropic_api_key() -> str:
     return require_credential("anthropic-api-key")
 
 
-def build_claude_model(model_id: str) -> AnthropicModel:
-    """A Claude model on Anthropic's own API, cached and never tool-forced.
+class SchemaEnforcementFailed(UnexpectedModelBehavior):
+    """Retain usage for metering without exposing rejected output to the agent."""
 
-    Opus, Sonnet and Haiku 5.5 answer a forced tool_choice ("any"/"tool")
-    with a 400, so structured output (WatchDecisions, HandlerPlan, ...) is
-    offered its output tool on "auto" for every Claude id. Thinking is left at
-    the model's default: adaptive on the 5.5 generation, which rejects an
-    explicit disabled setting and sampling parameters alike, and nothing here
-    sends either.
-    """
-    provider = AnthropicProvider(api_key=anthropic_api_key())
-    return AnthropicModel(
-        model_id,
-        provider=provider,
-        profile=merge_profile(
-            provider.model_profile(model_id),
-            ModelProfile(supports_forced_tool_choice=False),
-        ),
-        settings=ANTHROPIC_CACHE_SETTINGS,
-    )
+    def __init__(self, usage: RequestUsage):
+        super().__init__("Anthropic returned schema_enforcement_failed")
+        self.usage = usage
+
+
+class _ClaudeModel(AnthropicModel):
+    # Agent.run uses request() even when the SDK streams internally. Never
+    # expose incremental tool calls before the final stop reason arrives.
+    request_stream = Model.request_stream
+
+    async def request(self, messages, model_settings, model_request_parameters):
+        response = await super().request(
+            messages, model_settings, model_request_parameters
+        )
+        # Pydantic AI keeps unknown stop reasons only in provider_details.
+        stop_reason = (response.provider_details or {}).get("finish_reason")
+        if stop_reason == "schema_enforcement_failed":
+            raise SchemaEnforcementFailed(response.usage)
+        return response
+
+
+class _Opus56Model(_ClaudeModel):
+    def prepare_request(self, model_settings, model_request_parameters):
+        settings, params = super().prepare_request(
+            model_settings, model_request_parameters
+        )
+        # Provider-specific settings and raw body overrides take precedence
+        # over the profile, even when it says thinking is always on.
+        settings = dict(settings or {})
+        settings["anthropic_thinking"] = {
+            **(settings.get("anthropic_thinking") or {}),
+            "type": "adaptive",
+        }
+        settings.pop("anthropic_speed", None)
+        # Pydantic AI maps a named thinking level to effort itself.
+        effort = settings.get("anthropic_effort")
+        if not effort and not isinstance(params.thinking, str):
+            settings["anthropic_effort"] = "medium"
+        if extra := settings.get("extra_body"):
+            settings["extra_body"] = {
+                k: v
+                for k, v in extra.items()
+                if k not in {"thinking", "speed", "tool_choice"}
+            }
+        return settings, params
 
 
 def reasoning_settings(
@@ -90,13 +121,32 @@ def build_model(model_id: str) -> Model:
     # Claude first: Anthropic serves it directly, with the funded key and
     # 1-hour prompt caching, even when a LiteLLM proxy is configured.
     if model_id.startswith("claude-"):
-        return build_claude_model(model_id)
+        provider = AnthropicProvider(api_key=anthropic_api_key())
+        # Offer structured output tools on auto for every Claude model.
+        overrides = AnthropicModelProfile(supports_forced_tool_choice=False)
+        model_cls = _ClaudeModel
+        if model_id.startswith("claude-opus-5-6"):
+            # Pydantic AI 2.57 treats 5.6 as generic Opus 5. It already
+            # disallows sampling and budget thinking and supports adaptive.
+            overrides.update(
+                thinking_always_enabled=True,
+                anthropic_binds_thinking_blocks=True,
+                anthropic_supports_fast_speed=False,
+                anthropic_disallows_top_effort_when_thinking_disabled=False,
+            )
+            model_cls = _Opus56Model
+        return model_cls(
+            model_id,
+            provider=provider,
+            profile=merge_profile(provider.model_profile(model_id), overrides),
+            settings=ANTHROPIC_CACHE_SETTINGS,
+        )
     if model_id.startswith("anthropic/"):
         # OpenRouter's Claude ids would skip the direct key and its caching,
         # and price as OpenRouter rows. Fail at startup with the fix instead.
         raise ValueError(
             f"{model_id!r}: Claude models are served directly by Anthropic; "
-            "use the direct id (e.g. claude-opus-5-5)"
+            "use the direct id (e.g. claude-opus-5-6)"
         )
     litellm_endpoint = os.getenv("LITELLM_ENDPOINT", "").rstrip("/")
     litellm_api_key = get_credential("litellm-api-key")

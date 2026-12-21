@@ -808,7 +808,7 @@ def strip_claude_thinking(
 
     Returns ``messages`` itself when there was nothing to remove.
 
-    A Claude 5.5 thinking block is signed against the model and the exact
+    A Claude thinking block is signed against the model and the exact
     conversation prefix that produced it (system prompt, tools, every earlier
     message, the block before it). Replayed after that prefix changes, it is a
     400 on accounts the API enforces, and the new Claude key's account is one.

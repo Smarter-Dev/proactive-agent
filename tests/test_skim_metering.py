@@ -18,7 +18,7 @@ from proactive_agent.engine import AgentEngine, SkimRunner
 from proactive_agent.environment import ChannelEnvironment, InstructionStore
 from proactive_agent.parity import ProactiveDeps, build_proactive_agent
 
-AGENT = "claude-opus-5-5"
+AGENT = "claude-opus-5-6"
 SKIM = "glm-5.3-flash"
 CALL = RequestUsage(input_tokens=30_000, output_tokens=40)
 REPLY = RequestUsage(input_tokens=31_000, output_tokens=20)
