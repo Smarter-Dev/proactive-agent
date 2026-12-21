@@ -170,6 +170,7 @@ class AgentEngine:
         channel_envs: object | dict[str, ChannelEnvironment],
         brief_preamble: str = "",
         full_brief_preamble: str | None = None,
+        scheduled_brief: str = "",
     ) -> ActivationResult:
         """``full_brief_preamble``, when given, is the whole head of the
         brief (channels, recipes, memory) and ``brief_preamble`` only its
@@ -210,6 +211,10 @@ class AgentEngine:
             enabled_channels=enabled_channels,
             notifications_only=full_brief_preamble is not None,
         )
+        if scheduled_brief:
+            # Keep the reminder after the notifications heading. Everything
+            # above it is read back as the guild's channels, recipes or memory.
+            rest = joined_blocks(rest, LedgeredText.plain(scheduled_brief))
         brief: LedgeredText | Callable = joined_blocks(
             LedgeredText.plain(brief_preamble), rest
         )

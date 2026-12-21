@@ -4,14 +4,19 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 import httpx
 
 from proactive_agent.contracts import (
     BlockedUsersList,
+    DueWake,
     EnabledChannel,
     HistorySnapshot,
+    ScheduledWake,
 )
+
+WAKES = "/proactive-wakes/v1"
 
 
 class ApplicationAPIError(Exception):
@@ -68,6 +73,56 @@ class ApplicationAPI:
             allow_not_found=True,
         )
         return None if response is None else response.json()
+
+    async def schedule_wake(self, guild_id: str, payload: dict) -> ScheduledWake:
+        response = await self._request(
+            "POST", f"{WAKES}/guilds/{guild_id}", json=payload
+        )
+        return ScheduledWake.model_validate(response.json())
+
+    async def list_scheduled_wakes(self, guild_id: str) -> list[ScheduledWake]:
+        response = await self._request("GET", f"{WAKES}/guilds/{guild_id}")
+        return [
+            w
+            for row in response.json()
+            if (w := ScheduledWake.model_validate(row)).guild_id == guild_id
+        ]
+
+    async def cancel_scheduled_wake(self, guild_id: str, key: UUID) -> bool:
+        response = await self._request("DELETE", f"{WAKES}/guilds/{guild_id}/{key}")
+        return response.json() is True
+
+    async def due_wakes(self, after: str = "") -> list[DueWake]:
+        response = await self._request(
+            "POST", f"{WAKES}/due", params={"after": after}, allow_not_found=True
+        )
+        if response is None:  # Web hasn't rolled out v1 yet.
+            return []
+        return [DueWake.model_validate(row) for row in response.json()]
+
+    async def claim_wake(self, due: DueWake) -> ScheduledWake | None:
+        response = await self._request(
+            "POST", f"{WAKES}/guilds/{due.guild_id}/{due.id}/claim"
+        )
+        row = response.json()
+        if row is None:
+            return None
+        wake = ScheduledWake.model_validate(row)
+        if (wake.guild_id, wake.channel_id, wake.id) != (
+            due.guild_id,
+            due.channel_id,
+            due.id,
+        ) or not wake.attempts:
+            raise ApplicationAPIError(None, "Mismatched scheduled wake claim")
+        return wake
+
+    async def finish_wake(self, wake: ScheduledWake, *, success: bool) -> None:
+        # A cancelled or purged claim is already settled (200 false).
+        await self._request(
+            "POST",
+            f"{WAKES}/guilds/{wake.guild_id}/{wake.id}/finish",
+            params={"attempt": wake.attempts, "success": success},
+        )
 
     async def get_history(self, guild_id: str) -> HistorySnapshot | None:
         response = await self._request(

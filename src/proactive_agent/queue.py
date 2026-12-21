@@ -14,12 +14,12 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from redis.exceptions import ResponseError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
-from proactive_agent.contracts import NotificationEnvelope
+from proactive_agent.contracts import NotificationEnvelope, ScheduledWake
 from proactive_agent.keys import (
     DEAD_LETTER_STREAM_KEY,
     FORUM_READY_STREAM_KEY,
@@ -186,6 +186,14 @@ class WakeBatch:
     dropped: int
     # A wake of the forum-post lane.
     forum: bool = False
+
+    # Scheduled batches have no Redis entries. Their identity survives a
+    # lease expiry for the action journal, while each attempt is billed.
+    scheduled: ScheduledWake | None = None
+
+    @property
+    def trace_id(self) -> UUID:
+        return self.scheduled.id if self.scheduled else self.waking[0].envelope.trace_id
 
     @property
     def notifications(self) -> tuple[NotificationEnvelope, ...]:

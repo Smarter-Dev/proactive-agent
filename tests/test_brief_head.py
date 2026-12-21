@@ -454,7 +454,9 @@ def test_the_closing_guidance_is_in_the_system_prompt_not_each_brief():
     ) in prompt
     assert "If anything in this wake deserves a follow-up" in prompt
     assert (
-        "call set_watch_instruction now with a TTL. Then finish with a "
+        "use set_watch_instruction with a TTL for new activity. "
+        "For a specific time, use schedule_wake to check back even if the channel "
+        "stays quiet. List pending wakes first and avoid duplicates. Then finish with a "
         "one-sentence note on what you did and why."
     ) in prompt
     # The legacy single-channel brief still ends with it.

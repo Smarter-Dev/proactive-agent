@@ -216,6 +216,7 @@ async def run() -> None:
     worker = ProactiveWorker(
         queue,
         runtimes,
+        scheduled_api=api,
         concurrency=settings.proactive_worker_concurrency,
         max_attempts=settings.proactive_max_attempts,
         services=(

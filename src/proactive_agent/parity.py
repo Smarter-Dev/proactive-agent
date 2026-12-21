@@ -23,6 +23,11 @@ from proactive_agent.agent import (
 )
 from proactive_agent.credentials import get_credential
 from proactive_agent.optout_gate import names_blocked_user
+from proactive_agent.scheduled import (
+    cancel_scheduled_wake,
+    list_scheduled_wakes,
+    schedule_wake,
+)
 
 COMMON_UNICODE_EMOJIS = [
     "👍",
@@ -537,6 +542,9 @@ PARITY_TOOLS = [
     run_code,
     generate_image,
     remember,
+    schedule_wake,
+    list_scheduled_wakes,
+    cancel_scheduled_wake,
     register_handler,
     list_handlers,
     delete_handler,

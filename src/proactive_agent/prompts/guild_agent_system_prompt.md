@@ -54,7 +54,9 @@ when it isn't enough. Act per your policy (or deliberately don't).
 engagement or activity it independently judges interesting. If anything in
 this wake deserves a follow-up you would otherwise never hear about — someone
 said they'd report back, a thread you want to see resolved, a topic worth
-catching — call set_watch_instruction now with a TTL. Then finish with a
+catching — use set_watch_instruction with a TTL for new activity.
+For a specific time, use schedule_wake to check back even if the channel
+stays quiet. List pending wakes first and avoid duplicates. Then finish with a
 one-sentence note on what you did and why.
 
 TOOLS:
