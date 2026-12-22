@@ -11,8 +11,9 @@ import json
 import logging
 import re
 import sys
+import unicodedata
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from proactive_agent import safe_fetch
 from proactive_agent.credentials import get_credential
@@ -22,17 +23,49 @@ logger = logging.getLogger(__name__)
 # A Discord attachment link's query is a signature that opens the file.
 _SIGNED_QUERY = re.compile(r"(discordapp\.(?:com|net)/[^?\s\"]*)\?[^\s\"]*")
 
+# A backslash counts only as part of an encoded ``&``; any other belongs to the
+# text around the link, as in an encoded newline or quote.
+_QUERY_CHAR = r"(?:[A-Za-z0-9_=&%.-]|\\+u0026)"
 
 _ATTACHMENT_SIGNATURE = re.compile(
     r"((?:cdn|media)\.discordapp\.(?:com|net)\.?(?::\d+)?/+"
-    r"(?:ephemeral-)?attachments/[^?\s\"'<>]*)\?[A-Za-z0-9_=&%.\\-]*",
+    r"(?:ephemeral-)?attachments/[^?\s\"'<>]*)\?" + _QUERY_CHAR + "*",
     re.IGNORECASE,
 )
+# The same link typed with spaces or quotes in its filename. The path may run
+# on into prose here, so only a query holding the signature itself counts.
+_SPACED_ATTACHMENT_SIGNATURE = re.compile(
+    r"((?:cdn|media)\.discordapp\.(?:com|net)\.?(?::\d+)?/+"
+    r"(?:ephemeral-)?attachments/(?:(?!://)[^?\n]){0,300}?)"
+    r"\?" + _QUERY_CHAR + r"*?(?:\b|(?<=\\u0026))hm=" + _QUERY_CHAR + "*",
+    re.IGNORECASE,
+)
+_ATTACHMENT_MENTION = re.compile(
+    r"(?:cdn|media)\.discordapp\.(?:com|net).*attachments", re.DOTALL
+)
+# Characters a URL parser may drop, so they can't separate the parts of a link.
+_IGNORED_IN_LINKS = re.compile(r"[^!-~]")
+# Decoding a link takes time that grows with the square of its length.
+MAX_LINK_CHARS = 8192
+
+
+def mentions_attachment(url: str) -> bool:
+    """Whether a Discord attachment link is anywhere in this one, however it
+    is nested or encoded. A link too long to check counts as one."""
+    if len(url) > MAX_LINK_CHARS:
+        return True
+    # Each decoding that changes the text shortens it, so this ends.
+    while (decoded := unquote(url)) != url:
+        url = decoded
+    url = unicodedata.normalize("NFKC", url).replace("\u3002", ".").lower()
+    url = _IGNORED_IN_LINKS.sub("", url)
+    return _ATTACHMENT_MENTION.search(url.replace("\\", "/")) is not None
 
 
 def strip_link_signatures(text: str) -> str:
     """The text with every Discord attachment link's signature removed."""
-    return _ATTACHMENT_SIGNATURE.sub(r"\1", text)
+    text = _ATTACHMENT_SIGNATURE.sub(r"\1", text)
+    return _SPACED_ATTACHMENT_SIGNATURE.sub(r"\1", text)
 
 
 def loggable(url: str) -> str:
@@ -79,8 +112,11 @@ async def fetch_via_jina(url: str) -> dict[str, str] | None:
     """Fetch a URL via Jina Reader, returning markdown content.
 
     Returns dict with keys ``title``, ``description``, ``content``, ``url``
-    on success, or ``None`` on failure.
+    on success, or ``None`` on failure. An attachment link is never sent: Jina
+    is an outside service and the link opens a member's file.
     """
+    if mentions_attachment(url):
+        return None
     api_key = get_credential("jina-api-key")
     headers: dict[str, str] = {"Accept": "application/json"}
     if api_key:
@@ -231,6 +267,7 @@ def strip_html(html: str) -> str:
 
 __all__ = [
     "MAX_DOWNLOAD_BYTES",
+    "MAX_LINK_CHARS",
     "USER_AGENT",
     "_HTML_TAG_RE",
     "_SCRIPT_STYLE_RE",
@@ -241,6 +278,7 @@ __all__ = [
     "fetch_youtube_metadata",
     "follow_redirects",
     "is_youtube_url",
+    "mentions_attachment",
     "strip_html",
     "strip_link_signatures",
 ]

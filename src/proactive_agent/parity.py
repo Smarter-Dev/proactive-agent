@@ -226,6 +226,12 @@ async def web_search(ctx, query: str) -> list[dict[str, str]]:
 
 async def web_read(ctx, url: str, instruction: str = "", raw: bool = False):
     """Read a URL — web page, PDF, YouTube, image/audio, or a message <attachment> — and get a summary guided by `instruction`; say what to look for. `raw=true` gives you the thing itself instead: an image (jpeg, png, gif, webp) as the picture, or a text file, page or PDF as its whole text (an error if over 40,000 characters; audio and video can't be raw). Use raw only when a summary can't carry the full meaning, such as looking at an image with no purpose but to see it; otherwise leave it false."""
+    if len(url) > web_fetch.MAX_LINK_CHARS:
+        return {
+            "url": "",
+            "error": "link_too_long",
+            "detail": "That link is too long to open.",
+        }
     gate = _AttachmentGate(ctx.deps)
     try:
         attachment = discord_attachment(url)
@@ -284,6 +290,10 @@ class _AttachmentGate:
         # An attachment was read whose message was not found.
         self.unverified = False
         self._seen: dict[tuple[str, str], str | None] = {}
+
+    @property
+    def saw_attachment(self) -> bool:
+        return bool(self._seen)
 
     @property
     def restricted(self) -> bool:
@@ -450,19 +460,19 @@ def _path_extension(url: str) -> str:
     return filename[filename.rfind(".") :].lower() if "." in filename else ""
 
 
+def _is_file(url: str) -> bool:
+    """A link that is downloaded here and never given to the page reader."""
+    return discord_attachment(url) is not None or web_fetch.mentions_attachment(url)
+
+
 async def _media_summary(
     ctx,
-    fetch_url: str,
+    fetched: safe_fetch.Fetched,
     url: str,
     instruction: str,
     kind: str,
-    extension: str,
-    gate: _AttachmentGate,
+    media_type: str,
 ) -> dict:
-    fetched = await web_fetch.fetch_bytes(fetch_url, gate=gate)
-    if fetched is None:
-        return {"url": url, "kind": kind, "summary": "", "error": "fetch_failed"}
-    media_type = _EXT_MEDIA_TYPE.get(extension) or fetched.content_type
     failed = {"url": url, "kind": kind, "summary": "", "error": "media_read_failed"}
     if ctx.deps.describe_media is None:
         return failed
@@ -483,10 +493,14 @@ async def _summarized(
     ctx, fetch_url: str, url: str, instruction: str, gate: _AttachmentGate
 ) -> dict:
     extension = _path_extension(fetch_url)
-    if extension not in _EXT_MEDIA_TYPE and extension != ".pdf":
+    if (
+        not _is_file(fetch_url)
+        and extension not in _EXT_MEDIA_TYPE
+        and extension != ".pdf"
+    ):
         # A page: walk its redirects first, since one may end at a file.
         final = await web_fetch.follow_redirects(fetch_url, gate=gate)
-        if final is None and gate.restricted:
+        if final is None and (gate.restricted or gate.saw_attachment):
             # Unwalked, the page reader could be sent anywhere.
             return {"url": url, "title": "", "summary": "", "error": "fetch_failed"}
         if final is not None and not web_fetch.is_youtube_url(fetch_url):
@@ -495,9 +509,20 @@ async def _summarized(
     if media_type:
         kind = "image" if media_type.startswith("image/") else "audio"
         async with safe_fetch.heavy_slot():
+            fetched = await web_fetch.fetch_bytes(fetch_url, gate=gate)
+            if fetched is None:
+                return {
+                    "url": url,
+                    "kind": kind,
+                    "summary": "",
+                    "error": "fetch_failed",
+                }
             return await _media_summary(
-                ctx, fetch_url, url, instruction, kind, extension, gate
+                ctx, fetched, url, instruction, kind, media_type
             )
+    if _is_file(fetch_url):
+        async with safe_fetch.heavy_slot():
+            return await _file_summary(ctx, fetch_url, url, instruction, gate)
     title = ""
     if web_fetch.is_youtube_url(fetch_url):
         metadata = await web_fetch.fetch_youtube_metadata(fetch_url)
@@ -520,6 +545,41 @@ async def _summarized(
             }
         title = fetched_page.get("title", "")
         content = fetched_page.get("content", "")
+    return await _text_summary(ctx, url, title, content, instruction)
+
+
+async def _file_summary(
+    ctx, fetch_url: str, url: str, instruction: str, gate: _AttachmentGate
+) -> dict:
+    """The summary of an attached file that its name doesn't mark as an image
+    or audio, downloaded here."""
+    failed = {"url": url, "title": "", "summary": ""}
+    fetched = await web_fetch.fetch_bytes(fetch_url, gate=gate)
+    if fetched is None:
+        return failed | {"error": "fetch_failed"}
+    data, content_type = fetched.data, fetched.content_type.lower()
+    title = url.split("?", 1)[0].rsplit("/", 1)[-1]
+    if data.startswith(b"%PDF-") or content_type == "application/pdf":
+        extracted = await web_fetch.extract_pdf(data, 100_000)
+        content = "" if extracted is None else extracted[0]
+    elif content_type.startswith(("image/", "audio/")) and (
+        content_type != "image/svg+xml"
+    ):
+        kind = content_type.split("/", 1)[0]
+        return await _media_summary(ctx, fetched, url, instruction, kind, content_type)
+    elif content_type.startswith("video/") or b"\0" in data:
+        return failed | {
+            "error": "unsupported",
+            "detail": "That file is not an image, audio, a PDF or readable text.",
+        }
+    else:
+        content = data.decode("utf-8-sig", errors="replace")
+    return await _text_summary(ctx, url, title, content, instruction)
+
+
+async def _text_summary(
+    ctx, url: str, title: str, content: str, instruction: str
+) -> dict:
     if not content.strip():
         return {"url": url, "title": title, "summary": "", "error": "no_content"}
     content = content[:100_000]

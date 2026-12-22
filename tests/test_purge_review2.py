@@ -433,11 +433,12 @@ async def test_consumer_marks_itself_alive_and_survives_redis_errors(
     stop = asyncio.Event()
     await submit(redis_client, command())
     task = asyncio.create_task(replica.consumer.run(stop))
+    key = "privacy:v1:consumer:worker:host-42"
+    # The marker is written after the purge is acknowledged.
     for _ in range(400):
-        if api.acks:
+        if api.acks and await redis_client.exists(key):
             break
         await asyncio.sleep(0.05)
-    key = "privacy:v1:consumer:worker:host-42"
     assert await redis_client.exists(key)
     assert 0 < await redis_client.ttl(key) <= 180
     stop.set()

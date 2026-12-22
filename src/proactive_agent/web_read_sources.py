@@ -44,6 +44,7 @@ _ATTACHMENT_FOLDERS = {"attachments", "ephemeral-attachments"}
 # page reader.
 _PROXY_HOST = re.compile(r"images-ext-[0-9]+\.discordapp\.net")
 _READER_HOST = "r.jina.ai"
+_READER_DOMAIN = "jina.ai"
 _SNOWFLAKE = re.compile(r"[0-9]{1,22}")
 _IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
 _DECODING = threading.Lock()
@@ -118,6 +119,16 @@ def _unwrapped(url: str) -> str:
     return inner if inner != url and _attachment_path(inner) else url
 
 
+def _is_proxy(url: str) -> bool:
+    try:
+        host = httpx.URL(url).host.lower().rstrip(".")
+    except (httpx.InvalidURL, TypeError, ValueError):
+        return False
+    if host == _READER_DOMAIN or host.endswith(f".{_READER_DOMAIN}"):
+        return True
+    return _PROXY_HOST.fullmatch(host) is not None
+
+
 def _attachment_path(url: str) -> tuple[str, list[str]] | None:
     """``(host, path segments)`` of a link into Discord's attachment folders,
     however it is spelled: the host as httpx would connect to it, the path
@@ -140,12 +151,21 @@ def _attachment_path(url: str) -> tuple[str, list[str]] | None:
     return host, segments
 
 
+def _unusable() -> FetchRefused:
+    return FetchRefused(
+        "attachment_unavailable", "That attachment link is not a usable one."
+    )
+
+
 def discord_attachment(url: str) -> tuple[str, str] | None:
     """``(channel_id, attachment_id)`` of a Discord attachment link; None for
-    other links. An attachment link of a shape nobody can attribute is refused.
+    other links. An attachment link of a shape nobody can attribute is refused,
+    and so is a proxy or reader link that hides one in a spelling not unwrapped.
     """
     found = _attachment_path(_unwrapped(url))
     if found is None:
+        if _is_proxy(url) and web_fetch.mentions_attachment(url):
+            raise _unusable()
         return None
     _, segments = found
     if (
@@ -154,9 +174,7 @@ def discord_attachment(url: str) -> tuple[str, str] | None:
         or not _SNOWFLAKE.fullmatch(segments[1])
         or not _SNOWFLAKE.fullmatch(segments[2])
     ):
-        raise FetchRefused(
-            "attachment_unavailable", "That attachment link is not a usable one."
-        )
+        raise _unusable()
     return segments[1], segments[2]
 
 
@@ -308,13 +326,16 @@ async def read_raw(url: str, gate: safe_fetch.Gate | None = None) -> RawContent:
     async with safe_fetch.heavy_slot():
         fetched = await web_fetch.fetch_bytes(url, gate=gate)
         if fetched is None:
-            if discord_attachment(url) is not None:
+            # A redirect may have led to an attachment before the failure.
+            if discord_attachment(url) is not None or getattr(
+                gate, "saw_attachment", False
+            ):
                 raise RawReadError("fetch_failed", "The file could not be downloaded.")
             # The page reader may manage a server this can't, but with a
             # restriction in force it only gets a link whose hops were seen.
             if getattr(gate, "restricted", False):
                 walked = await web_fetch.follow_redirects(url, gate=gate)
-                if walked is None:
+                if walked is None or gate.saw_attachment:
                     raise RawReadError("fetch_failed", "The page could not be fetched.")
             return await _page(url, gate)
         data, final = fetched.data, fetched.url
