@@ -532,8 +532,8 @@ class GuildRuntime:
         if not enabled_channels or (
             scheduled and scheduled.channel_id not in enabled_channels
         ):
-            if scheduled and scheduled.run_id:
-                await self.api.cancel_scheduled_wake(self.guild_id, scheduled.id)
+            # A temporarily disabled channel skips this run. The series
+            # still belongs to the guild and can resume when re-enabled.
             return ActivationResult(
                 responses=[],
                 input_tokens=0,

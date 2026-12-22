@@ -270,7 +270,15 @@ async def test_lost_completion_response_only_retries_the_ack(caplog, recurring):
 
 def series(**changes):
     return reminder(
-        **({"run_id": uuid4(), "runs_left": 3, "repeat_every_seconds": 86400} | changes)
+        **(
+            {
+                "run_id": uuid4(),
+                "first_due_at": NOW - timedelta(days=4),
+                "runs_left": 3,
+                "repeat_every_seconds": 86400,
+            }
+            | changes
+        )
     )
 
 
@@ -283,13 +291,18 @@ def test_incomplete_series_rejected_and_final_brief():
     text = wake_brief(row, NOW)
     assert "86400 seconds" in text and "3 runs left including this one" in text
     assert "last run" not in text
+    assert row.first_due_at.isoformat() in text
+    assert "member asks" in text and "repeat_count" in text
+    with pytest.raises(ValidationError):
+        ScheduledWake.model_validate(row.model_dump(exclude={"runs_left"}))
     assert str(row.id) in text and "cancel_scheduled_wake" in text
     last = wake_brief(series(runs_left=1, attempts=2), NOW + timedelta(days=10))
     assert "last run" in last and "late" in last and "retry" in last
 
 
-async def test_recurring_tools_wire_and_old_server_rejection():
-    row = series()
+@pytest.mark.parametrize("count", [None, 3, 2**63 - 1])
+async def test_recurring_tools_wire_and_old_server_rejection(count):
+    row = series(runs_left=count)
     due = route(row)
     calls = []
     replies = iter(
@@ -319,12 +332,16 @@ async def test_recurring_tools_wire_and_old_server_rejection():
             api=api, guild_id=GUILD, channel_id=CHANNEL, blocked_users=None
         )
     )
-    options = {"delay_seconds": 10, "repeat_every_seconds": 86400, "repeat_count": 3}
+    options = {"delay_seconds": 10, "repeat_every_seconds": 86400}
+    if count is not None:
+        options["repeat_count"] = count
     try:
         for bad in [
-            {"repeat_count": 101},
+            {"repeat_count": 2**63},
+            {"repeat_count": True},
+            {"repeat_count": 1.5},
             {"repeat_count": 0},
-            {"repeat_every_seconds": None},
+            {"repeat_every_seconds": None, "repeat_count": 2},
             {"repeat_every_seconds": 3599},
             {"repeat_every_seconds": MAX_DELAY + 1},
         ]:
@@ -336,7 +353,11 @@ async def test_recurring_tools_wire_and_old_server_rejection():
             "channel_id": CHANNEL,
         }
         listing = await list_scheduled_wakes(ctx)
-        assert "86400 seconds" in listing and "3 runs left" in listing
+        assert "86400 seconds" in listing and row.first_due_at.isoformat() in listing
+        expected = (
+            "Continues until cancelled" if count is None else f"{count} runs left"
+        )
+        assert expected in listing and expected in wake_brief(row, NOW)
         assert row.due_at.isoformat() in listing and str(row.id) in listing
         assert await api.due_wakes() == [due]
         assert await api.claim_wake(due) == row
@@ -388,7 +409,7 @@ async def test_discord_checkpoints_shared_only_within_a_run():
 
 
 @pytest.mark.parametrize("blocked", [True, False])
-async def test_worker_ends_series_if_channel_disabled_or_opt_out_races_claim(blocked):
+async def test_worker_skips_disabled_channel_and_cancels_on_opt_out(blocked):
     guild = Guild()
     member = "123456789012345678"
     row = series(note=f"Follow up with <{member}:kai>")
@@ -406,7 +427,10 @@ async def test_worker_ends_series_if_channel_disabled_or_opt_out_races_claim(blo
         await worker_for(guild, process.runtime, api)._run_scheduled(
             GUILD, [route(row)], asyncio.Event()
         )
-        guild.api.cancel_scheduled_wake.assert_awaited_once_with(GUILD, row.id)
+        if blocked:
+            guild.api.cancel_scheduled_wake.assert_awaited_once_with(GUILD, row.id)
+        else:
+            guild.api.cancel_scheduled_wake.assert_not_awaited()
         assert not process.model_calls
         api.finish_wake.assert_awaited_once_with(row, success=True)
     finally:

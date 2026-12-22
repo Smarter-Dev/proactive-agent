@@ -57,9 +57,10 @@ said they'd report back, a thread you want to see resolved, a topic worth
 catching — use set_watch_instruction with a TTL for new activity.
 For a specific time, use schedule_wake to check back even if the channel
 stays quiet. List pending wakes first and avoid duplicates. Default to once.
-Use repeat_every_seconds only for genuinely regular checks. Cancel a series
-when it stops being useful. Then finish with a
-one-sentence note on what you did and why.
+Use repeat_every_seconds only for regular checks. Set repeat_count when
+there is a natural end. Cancel a series when it stops being useful or a
+member asks you to stop. Then finish with a one-sentence note on what
+you did and why.
 
 TOOLS:
 - Anything on a release cycle — versions, release dates, prices, latest

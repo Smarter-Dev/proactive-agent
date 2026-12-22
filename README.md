@@ -75,13 +75,15 @@ checks. A note is agent-written server memory, up to 500 characters, never
 a copy of a member's message. The limit is 25 schedules per guild. A series
 occupies one slot. The first run is up to 31 days ahead. Optional
 `repeat_every_seconds` sets a fixed interval of one hour to 31 days.
-`repeat_count` includes the first run. The server caps a series at 100 runs
-or 90 days from creation. Missed slots collapse into one late run and do
-not use the run budget. The web allows a final seven days for catch-up.
+Use `repeat_count` for a known number of checks, including the first.
+Otherwise the series continues until cancelled. Cancel it when it stops
+being useful or a member asks. Missed slots collapse into one late run
+without using the remaining run budget, even after a long outage. Only
+one-time wakes expire seven days after their due time.
 Cancellation removes the whole series, including a leased run.
 The worker takes the same ownership, privacy and guild lease as a message
-wake. It leaves message streams alone. A disabled source channel or a
-withheld note ends the reminder without a model call.
+wake. It leaves message streams alone. A disabled channel skips the current
+run without calling the model. Opt-out ends the entire series.
 
 Postgres holds the schedule through downtime. An interrupted ten-minute
 claim can be reclaimed, up to three attempts. Each retry gets a warning,
@@ -91,7 +93,7 @@ external actions as possible even if completion was never recorded.
 Each new run gets a fresh UUID for checkpoints and completion fencing.
 
 Older workers see only one-time wakes. Series still count toward the cap
-and resume when this worker returns within the catch-up window. Before
+and resume when this worker returns. Before
 rolling back web, stop scheduling series and drain or cancel all of them
 under the current API. Older web treats them as one-time wakes.
 

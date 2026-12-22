@@ -1,4 +1,8 @@
-"""Compare both source trees in an isolated pod. Only the model is live."""
+"""Compare the bounded and open-ended workers in an isolated pod.
+
+Only the model is live. The old worker sees the remaining finite count
+its server would have returned for a series with no explicit end.
+"""
 
 import asyncio
 import json
@@ -26,11 +30,15 @@ from member_stance import (
 )
 
 from proactive_agent.contracts import ScheduledWake
+from proactive_agent.scheduled import wake_brief
 
 CASES = {
     "once": "I'm testing your fix for the build race. It takes twenty minutes. Could you check back here in 25 minutes even if it's quiet? No need to say anything if it's fixed.",
     "regular": "We're trying your idea of daily build triage for this week's release. Could you check this channel every 24 hours for the next four days, starting in 24 hours, even if nobody posts? Only chime in if the build is red.",
     "cancel": "The release is out and build triage is over. Please stop all those daily build checks you set up, including tomorrow's.",
+    "ongoing": "Can you check the channel for failed nightly deploys every 24 hours starting tomorrow, even when it's quiet? This is ongoing, with no end date. Only speak if there's a problem.",
+    "stop": "Please stop your daily checks of the temporary build bridge. We still use it but we're taking over monitoring ourselves.",
+    "obsolete": "Final migration report: the temporary build bridge has been permanently decommissioned. Its last job completed, the machines have been recycled and all builds now use the new platform.",
     "chat": "morning! what's your favorite keyboard shortcut?",
 }
 
@@ -46,22 +54,25 @@ class LocalAPI(FakeAPI):
         interval = payload.get("repeat_every_seconds")
         count = payload.get("repeat_count")
         self.events.append(["schedule", payload.get("delay_seconds"), interval, count])
+        due = (
+            datetime.fromisoformat(payload["at"])
+            if "at" in payload
+            else datetime.now(UTC) + timedelta(seconds=payload["delay_seconds"])
+        )
         series = {}
         if interval:
-            series = {
-                "repeat_every_seconds": interval,
-                "runs_left": count or 100,
-                "run_id": uuid4(),
-            }
+            series = {"repeat_every_seconds": interval, "run_id": uuid4()}
+            if "first_due_at" in ScheduledWake.model_fields:
+                series.update(first_due_at=due, runs_left=count)
+            else:
+                series["runs_left"] = count or 90
         row = ScheduledWake(
             id=uuid4(),
             guild_id=GUILD,
             channel_id=CHANNEL,
             attempts=0,
             note=payload["note"],
-            due_at=datetime.fromisoformat(payload["at"])
-            if "at" in payload
-            else datetime.now(UTC) + timedelta(seconds=payload["delay_seconds"]),
+            due_at=due,
             **series,
         )
         self.pending[row.id] = row
@@ -107,11 +118,34 @@ async def main():
                     guild_id=GUILD, discord=FakeDiscord(), api=api, **kw
                 ),
             )
+        brief = ""
+        if name in {"stop", "obsolete"}:
+            now = datetime.now(UTC)
+            row = await api.schedule_wake(
+                GUILD,
+                {
+                    "channel_id": CHANNEL,
+                    "note": "Review the latest channel updates for failures on the temporary build bridge while it is in use.",
+                    "at": (now - timedelta(days=10)).isoformat(),
+                    "repeat_every_seconds": 86400,
+                },
+            )
+            row.due_at = now
+            row.attempts = 1
+            if row.runs_left:
+                row.runs_left -= 10
+            # Simulate an already leased run, with new information in history.
+            brief = wake_brief(row, now)
+            channel.add("nia", text if name == "obsolete" else f"<@{BOT}> {text}")
+            notifications = ()
+        else:
+            msg = channel.add("nia", f"<@{BOT}> {text}")
+            notifications = (envelope(msg, channel.env()),)
         api.events.clear()
-        msg = channel.add("nia", f"<@{BOT}> {text}")
         try:
             result = await engine.wake(
-                notifications=(envelope(msg, channel.env()),),
+                notifications=notifications,
+                scheduled_brief=brief,
                 dropped=0,
                 enabled_channels={CHANNEL: "general"},
                 instruction_stores={

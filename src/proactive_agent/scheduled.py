@@ -10,14 +10,19 @@ from proactive_agent.contracts import ScheduledWake
 from proactive_agent.optout_gate import names_blocked_user
 
 MAX_DELAY = 31 * 86400
+BIGINT_MAX = 2**63 - 1
 TIME_ERROR = "Give exactly one future time with a UTC offset or a positive delay in seconds, up to 31 days ahead."
 
 
 def recurrence(wake: ScheduledWake) -> str:
     if wake.run_id is None:
         return ""
+    start = wake.first_due_at.astimezone(UTC).isoformat()
+    text = f" Series start {start}. Repeats every {wake.repeat_every_seconds} seconds."
+    if wake.runs_left is None:
+        return f"{text} Continues until cancelled."
     unit = "run" if wake.runs_left == 1 else "runs"
-    return f" Repeats every {wake.repeat_every_seconds} seconds, {wake.runs_left} {unit} left including this one."
+    return f"{text} {wake.runs_left} {unit} left including this one."
 
 
 def wake_brief(wake: ScheduledWake, now: datetime) -> str:
@@ -28,7 +33,8 @@ def wake_brief(wake: ScheduledWake, now: datetime) -> str:
         if wake.runs_left == 1:
             lines.append("This is the last run.")
         lines.append(
-            f"Cancel the series with cancel_scheduled_wake ({wake.id}) if no longer useful."
+            f"Cancel this series with cancel_scheduled_wake ({wake.id}) if it is no longer useful or a member asks you to stop. "
+            "Use repeat_count for checks with a natural end."
         )
     late = now - wake.due_at
     if late > timedelta(minutes=5):
@@ -56,9 +62,10 @@ async def schedule_wake(
     """Wake yourself in this server to check something later, even if no
     one posts. Use an ISO 8601 time with offset (at) or delay_seconds, up to
     31 days. Default to once. Only for regular checks, set repeat_every_seconds
-    (1 hour to 31 days) and optionally repeat_count (total runs including the
-    first, up to 100). Repeats stop after 90 days. Write a short note to
-    yourself in your own words about what to do or check (500 characters max).
+    (1 hour to 31 days). Set repeat_count (total runs including the first)
+    when the need has a natural end. Otherwise the series continues until
+    cancelled. Cancel it when no longer useful or when a member asks you to
+    stop. Write your own short note about what to check (500 characters max).
     Never quote or copy members' messages.
     Check list_scheduled_wakes first to avoid duplicates. This sends nothing
     automatically. Reassess when you wake."""
@@ -84,10 +91,14 @@ async def schedule_wake(
     else:
         payload["delay_seconds"] = delay_seconds
     if repeat_count is not None:
-        if repeat_every_seconds is None or not 1 <= repeat_count <= 100:
-            return (
-                "Use repeat_count (1 to 100 total runs) only with repeat_every_seconds."
-            )
+        if (
+            repeat_every_seconds is None
+            or type(repeat_count) is not int
+            or repeat_count < 1
+        ):
+            return "Use repeat_count (a positive whole number) only with repeat_every_seconds."
+        if repeat_count > BIGINT_MAX:
+            return f"repeat_count exceeds storage capacity ({BIGINT_MAX}). Omit it to repeat until cancelled."
         payload["repeat_count"] = repeat_count
     if repeat_every_seconds is not None:
         if not 3600 <= repeat_every_seconds <= MAX_DELAY:
@@ -112,7 +123,7 @@ async def schedule_wake(
 
 
 async def list_scheduled_wakes(ctx) -> str:
-    """List this server's pending wakes with IDs, next times, repeats, runs left and notes."""
+    """List this server's pending wakes with IDs, next times, series starts, intervals, runs left and notes."""
     try:
         rows = await ctx.deps.api.list_scheduled_wakes(ctx.deps.guild_id)
     except ApplicationAPIError:
