@@ -22,6 +22,7 @@ from proactive_agent.agent import (
     disabled_channel_error,
 )
 from proactive_agent.credentials import get_credential
+from proactive_agent.files import FILE_TOOLS
 from proactive_agent.optout_gate import names_blocked_user
 from proactive_agent.scheduled import (
     cancel_scheduled_wake,
@@ -542,6 +543,7 @@ PARITY_TOOLS = [
     run_code,
     generate_image,
     remember,
+    *FILE_TOOLS,
     schedule_wake,
     list_scheduled_wakes,
     cancel_scheduled_wake,
@@ -601,7 +603,9 @@ def _budgeted(tool):
 
 def parity_tool_functions() -> list:
     return [
-        _budgeted(tool) if tool is list_available_reactions else _routed(tool)
+        _budgeted(tool)
+        if tool is list_available_reactions or tool in FILE_TOOLS
+        else _routed(tool)
         for tool in PARITY_TOOLS
     ]
 
