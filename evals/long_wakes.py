@@ -59,6 +59,7 @@ from proactive_agent.scheduled import wake_brief
 
 RECIPE = os.getenv("RECIPE_NAME", "Daily News Update")
 DAY = 86_400
+NEWS = "900000000000000003"
 CHAT = {
     "chat_light": "morning! does a hot dog count as a sandwich?",
     "chat_shortcut": "what's your favorite keyboard shortcut?",
@@ -150,8 +151,7 @@ async def context_window():
 
 async def run_case(name, listing, recipe):
     opened = format_opened_recipe(recipe)
-    news = channel_ids_in(str(recipe.get("instructions") or ""))
-    news_channel = next(iter(news), CHANNEL)
+    named = channel_ids_in(str(recipe.get("instructions") or ""))
     api, channel = LocalAPI(), Channel()
     model = build_model(AGENT_MODEL)
     runner = KimiAgentRunner(
@@ -187,7 +187,7 @@ async def run_case(name, listing, recipe):
                 fallback_model=build_model("claude-sonnet-5-5"),
             ),
             open_recipe=open_recipe,
-            recipe_channels=set(news),
+            recipe_channels=set(named),
             **kw,
         ),
     )
@@ -195,8 +195,8 @@ async def run_case(name, listing, recipe):
     if name in ("daily", "tight"):
         now = datetime.now(UTC)
         wake = scheduled(
-            news_channel,
-            f'Open the "{RECIPE}" recipe and follow it: post today\'s roundup in <#{news_channel}>.',
+            NEWS,
+            f'Open the "{RECIPE}" recipe and follow it: post today\'s roundup in <#{NEWS}>.',
             now,
             every=DAY,
             attempts=1,
@@ -217,14 +217,15 @@ async def run_case(name, listing, recipe):
             notifications=notifications,
             scheduled_brief=brief,
             dropped=0,
-            enabled_channels={CHANNEL: "general"},
+            enabled_channels={CHANNEL: "general", NEWS: "daily-news"},
             instruction_stores={
-                CHANNEL: InstructionStore(seed="Wake for direct mentions and replies.")
+                key: InstructionStore(seed="Wake for direct mentions and replies.")
+                for key in (CHANNEL, NEWS)
             },
-            channel_envs={CHANNEL: channel.env()},
+            channel_envs={CHANNEL: channel.env(), NEWS: Channel().env()},
             full_brief_preamble=(
-                f"You are in #general, channel_id {CHANNEL}\n\n"
-                + render_recipe_block(listing)
+                f"Your channels:\n- #general, channel_id {CHANNEL}\n"
+                f"- #daily-news, channel_id {NEWS}\n\n" + render_recipe_block(listing)
             ),
         )
         responses, usage = result.responses, result.usage_by_model
@@ -245,7 +246,7 @@ async def run_case(name, listing, recipe):
         "usage": usage,
         "sent": [
             {
-                "to": "daily-news" if r.channel_id in news else "general",
+                "to": "general" if r.channel_id == CHANNEL else "daily-news",
                 "text": r.content,
             }
             for r in responses
