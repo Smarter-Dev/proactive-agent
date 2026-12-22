@@ -27,6 +27,7 @@ from test_attachments import (
 )
 
 from proactive_agent import safe_fetch, web_fetch, web_read_sources
+from proactive_agent.message_privacy import LedgeredText, MessageFacts
 from proactive_agent.optout_gate import scrub_history
 from proactive_agent.safe_fetch import FetchRefused
 from proactive_agent.transcript import BLOCKED_LINE
@@ -304,6 +305,26 @@ async def test_history_keeps_links_unsigned(web):
     assert ATTACHMENT_PATH in stored
     # Opening the bare link again signs it through the message.
     assert web_read_sources.discord_attachment(UNSIGNED) == (CHANNEL, ATTACHMENT)
+
+
+async def test_an_unsigned_brief_keeps_its_ledger(web):
+    brief = LedgeredText.from_parts(
+        [
+            (
+                f"kai: [attachment: cat.png, url={SIGNED}]",
+                (MessageFacts("1", KAI, False),),
+            )
+        ]
+    )
+    wake = Wake()
+
+    await wake.runner.wake(brief, wake.deps)
+
+    stored = wake.dumped()
+    assert "hm=" not in json.dumps(stored)
+    scrubbed = json.dumps(scrub_history(stored, Rules(KAI)))
+    assert "cat.png" not in scrubbed
+    assert BLOCKED_LINE in scrubbed
 
 
 def test_signatures_are_stripped_from_transcript_lines():

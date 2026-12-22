@@ -1570,13 +1570,16 @@ class KimiAgentRunner:
             for spent in meter.usage_by_model().values():
                 add_usage(usage, spent)
             raise
+        new_messages = result.new_messages()
+        if ledgered_brief is not None:
+            # First: it finds the brief by its exact text, which the edits
+            # below rewrite.
+            new_messages = with_brief_ledger(new_messages, ledgered_brief)
         new_messages = without_link_signatures(
             without_raw_reads(
-                without_file_data(without_stored_instructions(result.new_messages()))
+                without_file_data(without_stored_instructions(new_messages))
             )
         )
-        if ledgered_brief is not None:
-            new_messages = with_brief_ledger(new_messages, ledgered_brief)
         self.history = [*self.history, *new_messages]
         add_usage(usage, usage_dict(result.usage, result.new_messages()))
         self.last_tool_calls = tool_call_counts(
