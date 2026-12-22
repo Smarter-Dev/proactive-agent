@@ -28,10 +28,12 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     ModelResponsePart,
+    RetryPromptPart,
     SystemPromptPart,
     TextPart,
     ThinkingPart,
     ToolCallPart,
+    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models import Model
@@ -44,6 +46,7 @@ from proactive_agent.environment import (
     WakeActions,
 )
 from proactive_agent.errors import exception_trace
+from proactive_agent.files import FILE_TOOL_NAMES
 from proactive_agent.message_privacy import LedgeredText
 from proactive_agent.transcript import ISO_STAMP
 from proactive_agent.types import ProposedReaction, ProposedResponse
@@ -876,6 +879,28 @@ def with_brief_ledger(
     return messages
 
 
+def without_file_data(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """Keep tool pairs valid but expire paths and file text at the end of the wake."""
+
+    def sanitized(part):
+        if getattr(part, "tool_name", None) in FILE_TOOL_NAMES:
+            if isinstance(part, ToolCallPart):
+                return replace(part, args={})
+            if isinstance(part, (ToolReturnPart, RetryPromptPart)):
+                return replace(part, content="File data expired. Reopen if needed.")
+        return part
+
+    return [
+        replace(message, parts=[sanitized(part) for part in message.parts])
+        if any(
+            getattr(part, "tool_name", None) in FILE_TOOL_NAMES
+            for part in message.parts
+        )
+        else message
+        for message in messages
+    ]
+
+
 def without_stored_instructions(messages: list[ModelMessage]) -> list[ModelMessage]:
     """The messages with ``instructions`` cleared on every request.
 
@@ -1434,7 +1459,9 @@ class KimiAgentRunner:
             for spent in meter.usage_by_model().values():
                 add_usage(usage, spent)
             raise
-        new_messages = without_stored_instructions(result.new_messages())
+        new_messages = without_file_data(
+            without_stored_instructions(result.new_messages())
+        )
         if ledgered_brief is not None:
             new_messages = with_brief_ledger(new_messages, ledgered_brief)
         self.history = [*self.history, *new_messages]
