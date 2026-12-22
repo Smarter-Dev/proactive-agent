@@ -41,7 +41,7 @@ spec:
             # Key obfuscation (smarter-dev #482, #487): each credential lives
             # under an opaque key, its env var the uppercase of that key,
             # holding the v1-encoded value. The plain names are gone (phase 2).
-            # Not optional: a missing key fails the rollout.
+            # Not optional unless marked: a missing key fails the rollout.
             - name: FUC9HA
               valueFrom:
                 secretKeyRef:
@@ -52,6 +52,16 @@ spec:
                 secretKeyRef:
                   name: smarter-dev-secrets
                   key: fhi1ot
+            # Qubit's bot token, the identity the agent posts as once
+            # QUBIT_SWITCHED_AT or QUBIT_TEST_CHANNEL_IDS is set in
+            # smarter-dev-config (#598). Optional: without it only Qubit's
+            # sends fail, each logged at ERROR.
+            - name: VQ7K2D
+              valueFrom:
+                secretKeyRef:
+                  name: smarter-dev-secrets
+                  key: vq7k2d
+                  optional: true
             - name: IN8OID
               valueFrom:
                 secretKeyRef:

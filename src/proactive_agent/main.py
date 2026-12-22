@@ -37,6 +37,7 @@ from proactive_agent.parity import build_proactive_agent
 from proactive_agent.purge import PrivacyPurgeConsumer
 from proactive_agent.queue import RedisWakeQueue
 from proactive_agent.runtime import ActionJournal, GuildRuntime, GuildRuntimeRegistry
+from proactive_agent.sender import build_sender
 from proactive_agent.worker import ProactiveWorker
 
 logger = logging.getLogger(__name__)
@@ -65,6 +66,7 @@ async def run() -> None:
         qubit_user_id=settings.qubit_user_id or None,
         qubit_switched_at=settings.qubit_switched_at,
     )
+    sender = build_sender(settings, discord)
     history_repository = GuildHistoryRepository(redis_client, api)
     history_writer = DebouncedHistoryWriter(
         history_repository,
@@ -135,6 +137,7 @@ async def run() -> None:
             history_writer=history_writer,
             api=api,
             discord=discord,
+            sender=sender,
             redis=redis_client,
             queue=queue,
             journal=ActionJournal(redis_client),
@@ -247,6 +250,7 @@ async def run() -> None:
         await history_writer.close(
             timeout=settings.proactive_history_flush_timeout_seconds
         )
+        await sender.close()
         await discord.close()
         await api.close()
         await redis_client.aclose()

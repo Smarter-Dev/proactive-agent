@@ -155,7 +155,10 @@ def test_manifest_has_no_legacy_credential_env() -> None:
         if spec.opaque:
             assert spec.opaque in names
     assert "PROACTIVE_ALLOW_PLAIN_CREDENTIALS" not in manifest.read_text()
-    assert "optional: true" not in manifest.read_text()
+    # Only Qubit's token may be missing (sender.py says so and fails its sends).
+    optional = re.findall(r"key: (\w+)\n\s+optional: true", manifest.read_text())
+    assert optional == ["vq7k2d"]
+    assert manifest.read_text().count("optional: true") == 1
 
 
 def test_decoded_value_is_stripped(monkeypatch) -> None:

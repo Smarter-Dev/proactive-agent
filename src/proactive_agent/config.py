@@ -55,6 +55,11 @@ class Settings(BaseSettings):
     # a rollout keeps the old pod rather than running with half an identity.
     qubit_user_id: str = Field("", pattern=r"^([1-9][0-9]{16,19})?$")
     qubit_switched_at: AwareDatetime | None = None
+    # Channels Qubit posts in before the cutoff is set (sender.py): ids with
+    # commas between. A thread needs its own id here.
+    qubit_test_channel_ids: str = Field(
+        "", pattern=r"^\s*([1-9][0-9]{16,19}(\s*,\s*[1-9][0-9]{16,19})*)?\s*$"
+    )
     log_level: str = "INFO"
 
     @field_validator("qubit_switched_at", mode="before")
@@ -66,7 +71,14 @@ class Settings(BaseSettings):
     def cutoff_needs_qubit(self) -> Self:
         if self.qubit_switched_at is not None and not self.qubit_user_id:
             raise ValueError("QUBIT_SWITCHED_AT needs QUBIT_USER_ID")
+        if self.qubit_test_channels and not self.qubit_user_id:
+            raise ValueError("QUBIT_TEST_CHANNEL_IDS needs QUBIT_USER_ID")
         return self
+
+    @property
+    def qubit_test_channels(self) -> frozenset[str]:
+        ids = (part.strip() for part in self.qubit_test_channel_ids.split(","))
+        return frozenset(filter(None, ids))
 
     # Credentials are not settings fields: pydantic-settings would fill them
     # from the plain env names and .env. They come only from the opaque env vars.
@@ -77,6 +89,10 @@ class Settings(BaseSettings):
     @property
     def discord_bot_token(self) -> str:
         return get_credential("discord-bot-token")
+
+    @property
+    def qubit_bot_token(self) -> str:
+        return get_credential("qubit-bot-token")
 
     def require_runtime_secrets(self) -> None:
         missing = [

@@ -78,6 +78,7 @@ from proactive_agent.recipes import (
 )
 from proactive_agent.response_fitting import split_for_discord
 from proactive_agent.scheduled import wake_brief
+from proactive_agent.sender import DiscordSender, QubitSendRefused
 from proactive_agent.types import ActivationResult
 
 logger = logging.getLogger(__name__)
@@ -453,6 +454,13 @@ class GuildRuntime:
     channel_names: list | None = None
     channel_names_due_at: float = 0
     channel_names_read: asyncio.Task | None = None
+    # Posts what members see; ``discord`` reads and closes posts. Without one
+    # everything is the existing bot.
+    sender: DiscordSender | None = None
+
+    @property
+    def posts(self) -> DiscordSender:
+        return self.sender or DiscordSender(self.discord)
 
     async def process(self, batch: WakeBatch) -> ActivationResult:
         scheduled = batch.scheduled
@@ -732,6 +740,7 @@ class GuildRuntime:
             return ProactiveDeps(
                 guild_id=self.guild_id,
                 discord=self.discord,
+                sender=self.sender,
                 api=self.api,
                 summarize_web=self.summarize_web,
                 describe_media=self.media_reader,
@@ -835,7 +844,9 @@ class GuildRuntime:
             self.guild_id, ttl_seconds=FAILURE_NOTICE_INTERVAL_SECONDS
         ):
             return None
-        await self.discord.send_message(channel_id, failure_notice_text(error_type))
+        await self.posts.send_message(
+            channel_id, failure_notice_text(error_type), feature="failure notice"
+        )
         return channel_id
 
     async def _failure_notice_channel(self, batch: WakeBatch) -> str | None:
@@ -1142,11 +1153,23 @@ class GuildRuntime:
                 ):
                     sent_any = True
                     continue
-                sent = await self.discord.send_message(
-                    response.channel_id,
-                    part,
-                    reply_to_id=(response.reply_to_id if part_index == 0 else None),
-                )
+                try:
+                    sent = await self.posts.send_message(
+                        response.channel_id,
+                        part,
+                        feature="reply",
+                        reply_to_id=(response.reply_to_id if part_index == 0 else None),
+                    )
+                except QubitSendRefused:
+                    # The rest of a reply makes no sense without this part.
+                    await self._record_refused(
+                        batch,
+                        *(
+                            f"response:{response_index}:part:{later}"
+                            for later in range(part_index, len(parts))
+                        ),
+                    )
+                    break
                 await self.journal.record(
                     self.guild_id,
                     batch.wake_id,
@@ -1162,9 +1185,16 @@ class GuildRuntime:
             action_id = f"reaction:{index}"
             if await self.journal.completed(self.guild_id, batch.wake_id, action_id):
                 continue
-            await self.discord.add_reaction(
-                reaction.channel_id, reaction.message_id, reaction.emoji
-            )
+            try:
+                await self.posts.add_reaction(
+                    reaction.channel_id,
+                    reaction.message_id,
+                    reaction.emoji,
+                    feature="reaction",
+                )
+            except QubitSendRefused:
+                await self._record_refused(batch, action_id)
+                continue
             await self.journal.record(
                 self.guild_id, batch.wake_id, action_id, "reacted"
             )
@@ -1188,14 +1218,19 @@ class GuildRuntime:
                     ),
                     None,
                 )
-                sent = await self.discord.send_files(
-                    channel_id,
-                    [
-                        (image.filename, image.data, image.mime_type)
-                        for image in pending_images
-                    ],
-                    reply_to_id=reply_to_id,
-                )
+                try:
+                    sent = await self.posts.send_files(
+                        channel_id,
+                        [
+                            (image.filename, image.data, image.mime_type)
+                            for image in pending_images
+                        ],
+                        feature="image",
+                        reply_to_id=reply_to_id,
+                    )
+                except QubitSendRefused:
+                    await self._record_refused(batch, action_id)
+                    continue
                 await self.journal.record(
                     self.guild_id,
                     batch.wake_id,
@@ -1223,6 +1258,14 @@ class GuildRuntime:
                 continue
             await self.journal.record(self.guild_id, batch.wake_id, action_id, "closed")
         return dispatched
+
+    async def _record_refused(self, batch: WakeBatch, *action_ids: str) -> None:
+        """Mark sends Qubit was refused (the sender logged why) as done with, so
+        a retry of the wake for another reason does not try them again."""
+        for action_id in action_ids:
+            await self.journal.record(
+                self.guild_id, batch.wake_id, action_id, "refused"
+            )
 
     def _with_channel_mentions(self, parts: list[str]) -> list[str]:
         """The parts of a reply with "#name" of a channel made a mention.
