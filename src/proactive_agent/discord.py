@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 import httpx
 
+from proactive_agent.bot_identities import BotIdentities
 from proactive_agent.message_privacy import (
     REPLY_MESSAGE_TYPE,
     MessageFacts,
@@ -50,6 +51,8 @@ class DiscordREST:
         api_base: str = DISCORD_API_BASE,
         blocked_users=None,
         bot_user_id: str | None = None,
+        qubit_user_id: str | None = None,
+        qubit_switched_at: datetime | None = None,
     ):
         # Anything with is_blocked(user_id) and hides_message(...); None
         # blocks nobody (tests/evals).
@@ -58,6 +61,8 @@ class DiscordREST:
         # addressed to it. Until known (identify()) no message is, so an
         # addressed-only member's messages all stay hidden.
         self.bot_user_id = bot_user_id
+        self._qubit_user_id = qubit_user_id
+        self._qubit_switched_at = qubit_switched_at
         self._client = httpx.AsyncClient(
             base_url=api_base,
             headers={
@@ -68,6 +73,13 @@ class DiscordREST:
             transport=transport,
         )
         self._role_names: dict[str, dict[str, str]] = {}
+
+    @property
+    def identities(self) -> BotIdentities:
+        """The bot under both its ids (``bot_identities``)."""
+        return BotIdentities(
+            self.bot_user_id, self._qubit_user_id, self._qubit_switched_at
+        )
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -269,7 +281,7 @@ class DiscordREST:
         """
         referenced = record.get("referenced_message") or {}
         return self._hidden(
-            referenced, addressed_to_bot(referenced, self.bot_user_id, None)
+            referenced, addressed_to_bot(referenced, self.identities, None)
         )
 
     def _without_blocked_ids(self, content: str) -> str:
@@ -295,7 +307,7 @@ class DiscordREST:
         users.
         """
         author = record["author"]
-        addressed = addressed_to_bot(record, self.bot_user_id, referenced_author_id)
+        addressed = addressed_to_bot(record, self.identities, referenced_author_id)
         if self._hidden(record, addressed):
             return BlockedMessage()
         mentions = record.get("mentions", ())

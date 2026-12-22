@@ -19,6 +19,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from proactive_agent.bot_identities import BotIdentities
+
 LEDGER_KEY = "message_privacy"
 # Discord's type for a reply, and the reference type of a plain reply (a
 # forward has type 1 and confers nothing).
@@ -27,26 +29,30 @@ DEFAULT_REFERENCE_TYPE = 0
 
 
 def addressed_to_bot(
-    record: dict, bot_user_id: str | None, referenced_author_id: str | None
+    record: dict,
+    bot: BotIdentities | str | None,
+    referenced_author_id: str | None,
 ) -> bool:
     """Whether a raw Discord message is addressed to this bot.
 
-    True for the bot's own id in the message's ``mentions`` (Discord's parsed
-    list, so a name in text, an id in a code block or @everyone do not
-    count), or for a reply (type 19) whose referenced message the bot wrote,
-    ping on or off. ``referenced_author_id`` is None when that author is not
-    known; the reply then does not count.
+    ``bot`` is the bot's identities, or its id alone; which id counts until
+    when is ``BotIdentities``' rule. True for the bot in the message's
+    ``mentions`` (Discord's parsed list, so a name in text, an id in a code
+    block or @everyone do not count), or for a reply (type 19) whose
+    referenced message the bot wrote, ping on or off. ``referenced_author_id``
+    is None when that author is not known; the reply then does not count.
     """
-    if not bot_user_id:
-        return False
-    if any(str(user.get("id")) == bot_user_id for user in record.get("mentions") or ()):
+    if not isinstance(bot, BotIdentities):
+        bot = BotIdentities(bot)
+    mentioned = [user.get("id") for user in record.get("mentions") or ()]
+    if bot.mention_counts(mentioned, record.get("id"), record.get("content")):
         return True
     reference = record.get("message_reference") or {}
     return (
         int(record.get("type", 0)) == REPLY_MESSAGE_TYPE
         and reference.get("type", DEFAULT_REFERENCE_TYPE) == DEFAULT_REFERENCE_TYPE
         and reference.get("message_id") is not None
-        and referenced_author_id == bot_user_id
+        and bot.reply_counts(referenced_author_id, reference["message_id"])
     )
 
 

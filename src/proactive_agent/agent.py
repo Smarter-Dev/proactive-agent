@@ -386,11 +386,12 @@ GUILD_AGENT_SYSTEM_PROMPT = (_PROMPTS / "guild_agent_system_prompt.md").read_tex
 
 
 def build_guild_agent_system_prompt(
-    *, bot_display_name: str, bot_user_id: str, guild_name: str
+    *, bot_display_name: str, bot_user_id: str, guild_name: str, identity_note: str = ""
 ) -> str:
     return GUILD_AGENT_SYSTEM_PROMPT.format(
         bot_display_name=bot_display_name,
         bot_user_id=bot_user_id,
+        identity_note=identity_note,
         guild_name=guild_name,
         max_sends=MAX_SENDS_PER_WAKE,
         response_policy=OPERATING_POLICY_BRIEF,
