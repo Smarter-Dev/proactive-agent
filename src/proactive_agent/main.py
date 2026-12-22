@@ -60,7 +60,10 @@ async def run() -> None:
         api, redis_client, component="worker", replica_id=replica_id
     )
     discord = DiscordREST(
-        bot_token=settings.discord_bot_token, blocked_users=blocked_users
+        bot_token=settings.discord_bot_token,
+        blocked_users=blocked_users,
+        qubit_user_id=settings.qubit_user_id or None,
+        qubit_switched_at=settings.qubit_switched_at,
     )
     history_repository = GuildHistoryRepository(redis_client, api)
     history_writer = DebouncedHistoryWriter(
@@ -78,14 +81,16 @@ async def run() -> None:
     # Keeps the bot's own id, which decides whether a message is addressed
     # to it (smarter-dev #2).
     me = await discord.identify()
+    identity = discord.identities.for_prompt(me.get("username") or "the bot")
 
     async def build_runtime(guild_id: str) -> GuildRuntime:
         guild = await discord.guild(guild_id)
         agent_model = build_model(settings.proactive_agent_model)
         skim_model = build_model(settings.proactive_skim_model)
         system_prompt = build_guild_agent_system_prompt(
-            bot_display_name=me.get("username") or "the bot",
-            bot_user_id=str(me["id"]),
+            bot_display_name=identity.name,
+            bot_user_id=identity.user_id,
+            identity_note=identity.note,
             guild_name=guild.get("name") or guild_id,
         )
         agent = build_proactive_agent(agent_model, system_prompt=system_prompt)
@@ -194,8 +199,9 @@ async def run() -> None:
     async def dream_system_prompt(guild_id: str) -> str:
         guild = await discord.guild(guild_id)
         return build_guild_agent_system_prompt(
-            bot_display_name=me.get("username") or "the bot",
-            bot_user_id=str(me["id"]),
+            bot_display_name=identity.name,
+            bot_user_id=identity.user_id,
+            identity_note=identity.note,
             guild_name=guild.get("name") or guild_id,
         )
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from pydantic import Field
+from typing import Any, Self
+
+from pydantic import AwareDatetime, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from proactive_agent.credentials import get_credential
@@ -48,7 +50,23 @@ class Settings(BaseSettings):
     # The agent runs the nightly dream itself (smarter-dev #454). Off until the
     # web endpoints are live; the smarter-dev cron dreams meanwhile.
     proactive_dream_enabled: bool = False
+    # Qubit, the bot's second identity (bot_identities.py), from the shared
+    # ConfigMap. Both empty: one bot, as before. A bad value stops startup, so
+    # a rollout keeps the old pod rather than running with half an identity.
+    qubit_user_id: str = Field("", pattern=r"^([1-9][0-9]{16,19})?$")
+    qubit_switched_at: AwareDatetime | None = None
     log_level: str = "INFO"
+
+    @field_validator("qubit_switched_at", mode="before")
+    @classmethod
+    def blank_cutoff_is_unset(cls, value: Any) -> Any:
+        return None if value == "" else value
+
+    @model_validator(mode="after")
+    def cutoff_needs_qubit(self) -> Self:
+        if self.qubit_switched_at is not None and not self.qubit_user_id:
+            raise ValueError("QUBIT_SWITCHED_AT needs QUBIT_USER_ID")
+        return self
 
     # Credentials are not settings fields: pydantic-settings would fill them
     # from the plain env names and .env. They come only from the opaque env vars.
