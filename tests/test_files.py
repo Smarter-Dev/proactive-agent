@@ -13,7 +13,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 
-from proactive_agent.agent import without_file_data
+from proactive_agent.agent import ToolBudget, without_file_data
 from proactive_agent.api import ApplicationAPI
 from proactive_agent.files import (
     FILE_TOOL_NAMES,
@@ -79,7 +79,7 @@ async def test_files_wire_and_budget(caplog):
             ("rename", {"path": "private", "new_path": "archive"}),
             ("delete", {"path": "archive/reference"}),
         ]
-        ctx.deps.budget = SimpleNamespace(try_spend=lambda: False)
+        ctx.deps.budget = ToolBudget(limit=0, reserve=0)
         for tool in parity_tool_functions():
             if tool.__name__ in FILE_TOOL_NAMES:
                 await tool(ctx)
