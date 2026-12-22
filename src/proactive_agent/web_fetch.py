@@ -18,6 +18,29 @@ from proactive_agent.credentials import get_credential
 
 logger = logging.getLogger(__name__)
 
+# A Discord attachment link's query is a signature that opens the file.
+_SIGNED_QUERY = re.compile(r"(discordapp\.(?:com|net)/[^?\s\"]*)\?[^\s\"]*")
+
+
+def loggable(url: str) -> str:
+    """The URL as it may be logged: no attachment signature."""
+    return _SIGNED_QUERY.sub(r"\1", url)
+
+
+class _RedactSignedLinks(logging.Filter):
+    """httpx logs every request's URL at INFO."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                loggable(str(arg)) if "discordapp." in str(arg) else arg
+                for arg in record.args
+            )
+        return True
+
+
+logging.getLogger("httpx").addFilter(_RedactSignedLinks())
+
 USER_AGENT = "Smarter Dev Discord Bot - admin@smarter.dev"
 
 _SCRIPT_STYLE_RE = re.compile(
@@ -47,7 +70,9 @@ async def fetch_via_jina(url: str) -> dict[str, str] | None:
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.get(f"https://r.jina.ai/{url}", headers=headers)
             if resp.status_code != 200:
-                logger.debug("Jina Reader returned %s for %s", resp.status_code, url)
+                logger.debug(
+                    "Jina Reader returned %s for %s", resp.status_code, loggable(url)
+                )
                 return None
             data = resp.json().get("data", {})
             return {
@@ -57,7 +82,7 @@ async def fetch_via_jina(url: str) -> dict[str, str] | None:
                 "url": data.get("url", url),
             }
     except Exception as e:
-        logger.debug("Jina Reader failed for %s: %s", url, type(e).__name__)
+        logger.debug("Jina Reader failed for %s: %s", loggable(url), type(e).__name__)
         return None
 
 
@@ -85,7 +110,9 @@ async def fetch_youtube_metadata(url: str) -> dict[str, str]:
                     metadata["title"] = data["title"]
     except Exception as e:
         logger.debug(
-            "Could not fetch YouTube metadata for %s: %s", url, type(e).__name__
+            "Could not fetch YouTube metadata for %s: %s",
+            loggable(url),
+            type(e).__name__,
         )
     return metadata
 
@@ -109,7 +136,7 @@ async def fetch_pdf_text(url: str, max_chars: int = 20_000) -> str | None:
                         break
             return "\n\n".join(pages)[:max_chars]
     except Exception as e:
-        logger.debug("PDF fetch failed for %s: %s", url, type(e).__name__)
+        logger.debug("PDF fetch failed for %s: %s", loggable(url), type(e).__name__)
         return None
 
 
@@ -131,7 +158,7 @@ async def fetch_bytes(
             if len(data) > max_bytes:
                 logger.debug(
                     "fetch_bytes: %s is %d bytes, over the %d cap",
-                    url,
+                    loggable(url),
                     len(data),
                     max_bytes,
                 )
@@ -139,7 +166,7 @@ async def fetch_bytes(
             content_type = resp.headers.get("content-type", "").split(";")[0].strip()
             return data, content_type
     except Exception as e:
-        logger.debug("fetch_bytes failed for %s: %s", url, type(e).__name__)
+        logger.debug("fetch_bytes failed for %s: %s", loggable(url), type(e).__name__)
         return None
 
 

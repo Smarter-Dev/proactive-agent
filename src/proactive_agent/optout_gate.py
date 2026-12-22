@@ -245,7 +245,41 @@ def scrub_history(history: list[dict], blocked_users) -> list[dict]:
     """
     if blocked_users is None:
         return history
-    return [_scrub_message(message, blocked_users) for message in history]
+    scrubbed = [_scrub_message(message, blocked_users) for message in history]
+    return _without_hidden_reads_args(history, scrubbed)
+
+
+def _without_hidden_reads_args(history: list[dict], scrubbed: list[dict]) -> list[dict]:
+    """The arguments of a ``web_read`` whose result was just withheld: they
+    hold the link, and with it the file's name, of that member's attachment."""
+    hidden = {
+        part.get("tool_call_id")
+        for before, after in zip(history, scrubbed, strict=True)
+        for part, kept in zip(
+            before.get("parts") or (), after.get("parts") or (), strict=True
+        )
+        if isinstance(part, dict)
+        and part.get("part_kind") == "tool-return"
+        and part.get("tool_name") == "web_read"
+        and part.get("content") != kept.get("content")
+        and kept.get("content") == BLOCKED_LINE
+    }
+    if not hidden:
+        return scrubbed
+    return [
+        {
+            **message,
+            "parts": [
+                {**part, "args": {}}
+                if isinstance(part, dict)
+                and part.get("part_kind") == "tool-call"
+                and part.get("tool_call_id") in hidden
+                else part
+                for part in message.get("parts") or ()
+            ],
+        }
+        for message in scrubbed
+    ]
 
 
 def _scrub_message(message: dict, blocked_users) -> dict:

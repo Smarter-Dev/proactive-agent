@@ -469,7 +469,8 @@ def build_kimi_agent(
         messages = env.slice_around(around_message_id, radius=radius)
         if not messages:
             return f"No message with id {around_message_id} is visible."
-        transcript = env.render_ledgered(messages)
+        # The skim model cannot open files: names, not links.
+        transcript = env.render_ledgered(messages, attachment_urls=False)
         summary = await ctx.deps.skim_transcript(transcript.text)
         # The summary cannot be split by message: it stands or falls with
         # every message the skim read.
@@ -928,6 +929,39 @@ def without_file_data(messages: list[ModelMessage]) -> list[ModelMessage]:
         else message
         for message in messages
     ]
+
+
+# A tool return's metadata key: the text its content becomes after the wake.
+RAW_READ_KEY = "raw_read"
+
+
+def without_raw_reads(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """Expire what ``web_read`` returned raw: history keeps a short line with
+    the link. A picture stored as base64 would swamp the history's size
+    estimate, and a member's file is not kept. Claude thinking signed over
+    the raw content goes with it."""
+    revised = list(messages)
+    first_edit = None
+    for position, message in enumerate(messages):
+        if not isinstance(message, ModelRequest):
+            continue
+        parts = []
+        for part in message.parts:
+            if (
+                isinstance(part, ToolReturnPart)
+                and isinstance(part.metadata, dict)
+                and RAW_READ_KEY in part.metadata
+            ):
+                metadata = dict(part.metadata)
+                part = replace(
+                    part, content=metadata.pop(RAW_READ_KEY), metadata=metadata or None
+                )
+                first_edit = position if first_edit is None else first_edit
+            parts.append(part)
+        revised[position] = replace(message, parts=parts)
+    if first_edit is None:
+        return messages
+    return strip_claude_thinking(revised, start=first_edit)
 
 
 def without_stored_instructions(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -1492,8 +1526,8 @@ class KimiAgentRunner:
             for spent in meter.usage_by_model().values():
                 add_usage(usage, spent)
             raise
-        new_messages = without_file_data(
-            without_stored_instructions(result.new_messages())
+        new_messages = without_raw_reads(
+            without_file_data(without_stored_instructions(result.new_messages()))
         )
         if ledgered_brief is not None:
             new_messages = with_brief_ledger(new_messages, ledgered_brief)

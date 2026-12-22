@@ -63,12 +63,20 @@ class ChannelEnvironment:
         position = positions[0]
         return self.visible[max(0, position - radius) : position + radius + 1]
 
-    def render(self, messages: list[ChannelMessage | BlockedMessage]) -> str:
+    def render(
+        self,
+        messages: list[ChannelMessage | BlockedMessage],
+        *,
+        attachment_urls: bool = True,
+    ) -> str:
         """Transcript lines with speaker tags stable across the whole wake."""
-        return self.render_ledgered(messages).text
+        return self.render_ledgered(messages, attachment_urls=attachment_urls).text
 
     def render_ledgered(
-        self, messages: list[ChannelMessage | BlockedMessage]
+        self,
+        messages: list[ChannelMessage | BlockedMessage],
+        *,
+        attachment_urls: bool = True,
     ) -> LedgeredText:
         """The transcript and its ledger: one segment per message, carrying
         that message's privacy facts (none for a blocked line)."""
@@ -77,7 +85,11 @@ class ChannelEnvironment:
         return LedgeredText.from_parts(
             [
                 (
-                    render_transcript_line(message.to_record(), self._tags),
+                    render_transcript_line(
+                        message.to_record(),
+                        self._tags,
+                        attachment_urls=attachment_urls,
+                    ),
                     _privacy_facts(message),
                 )
                 for message in messages
