@@ -8,12 +8,15 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
+import pytest
+from pydantic import ValidationError
 from worker_harness import CHANNEL, GUILD, Guild
 
 from proactive_agent.api import ApplicationAPI, ApplicationAPIError
 from proactive_agent.contracts import DueWake, ScheduledWake
 from proactive_agent.keys import ownership_key, privacy_lock_key
 from proactive_agent.queue import RedisWakeQueue
+from proactive_agent.runtime import ActionJournal
 from proactive_agent.scheduled import (
     MAX_DELAY,
     cancel_scheduled_wake,
@@ -87,7 +90,7 @@ async def test_tool_inputs_and_guild_scope():
     assert "Cancelled" in await cancel_scheduled_wake(ctx, str(row.id))
     api.cancel_scheduled_wake.assert_awaited_once_with(GUILD, row.id)
     api.schedule_wake.side_effect = ApplicationAPIError(409, "conflict")
-    assert "20 pending" in await schedule_wake(ctx, "check", delay_seconds=5)
+    assert "25 one-time" in await schedule_wake(ctx, "check", delay_seconds=5)
 
 
 async def test_v1_wire_old_web_and_empty_claim():
@@ -98,7 +101,7 @@ async def test_v1_wire_old_web_and_empty_claim():
             (404, {}),
             (200, [due.model_dump(mode="json")]),
             (200, None),
-            (200, row.model_dump(mode="json")),
+            (200, row.model_dump(mode="json", exclude_none=True)),
             (200, False),
         ]
     )
@@ -240,11 +243,12 @@ async def test_failed_dispatch_keeps_lease_for_reclaim_and_never_logs_note(caplo
     assert wake.note not in caplog.text
 
 
-async def test_lost_completion_response_only_retries_the_ack():
+@pytest.mark.parametrize("recurring", [True, False])
+async def test_lost_completion_response_only_retries_the_ack(caplog, recurring):
     guild = Guild()
     await guild.blocked.refresh()
     await guild.redis.set(ownership_key(GUILD), "external")
-    wake = reminder()
+    wake = series() if recurring else reminder()
     runtime = SimpleNamespace(process=AsyncMock())
     api = SimpleNamespace(
         claim_wake=AsyncMock(return_value=wake),
@@ -258,3 +262,152 @@ async def test_lost_completion_response_only_retries_the_ack():
         True,
         True,
     ]
+    assert [call.args[0].run_id for call in api.finish_wake.await_args_list] == [
+        wake.run_id
+    ] * 2
+    assert "wake failed" not in caplog.text
+
+
+def series(**changes):
+    return reminder(
+        **({"run_id": uuid4(), "runs_left": 3, "repeat_every_seconds": 86400} | changes)
+    )
+
+
+def test_incomplete_series_rejected_and_final_brief():
+    with pytest.raises(ValidationError):
+        reminder(run_id=uuid4())
+    with pytest.raises(ValidationError):
+        reminder(repeat_every_seconds=3600, runs_left=2)
+    row = series()
+    text = wake_brief(row, NOW)
+    assert "86400 seconds" in text and "3 runs left including this one" in text
+    assert "last run" not in text
+    assert str(row.id) in text and "cancel_scheduled_wake" in text
+    last = wake_brief(series(runs_left=1, attempts=2), NOW + timedelta(days=10))
+    assert "last run" in last and "late" in last and "retry" in last
+
+
+async def test_recurring_tools_wire_and_old_server_rejection():
+    row = series()
+    due = route(row)
+    calls = []
+    replies = iter(
+        [
+            (200, row.model_dump(mode="json")),
+            (200, [row.model_dump(mode="json")]),
+            (200, [due.model_dump(mode="json")]),
+            (200, row.model_dump(mode="json")),
+            (200, False),
+            (200, True),
+            (422, {}),
+        ]
+    )
+
+    def handle(request):
+        calls.append(request)
+        status, data = next(replies)
+        return httpx.Response(status, content=json.dumps(data))
+
+    api = ApplicationAPI(
+        base_url="https://app.test/api",
+        api_key="test",
+        transport=httpx.MockTransport(handle),
+    )
+    ctx = SimpleNamespace(
+        deps=SimpleNamespace(
+            api=api, guild_id=GUILD, channel_id=CHANNEL, blocked_users=None
+        )
+    )
+    options = {"delay_seconds": 10, "repeat_every_seconds": 86400, "repeat_count": 3}
+    try:
+        for bad in [
+            {"repeat_count": 101},
+            {"repeat_count": 0},
+            {"repeat_every_seconds": None},
+            {"repeat_every_seconds": 3599},
+            {"repeat_every_seconds": MAX_DELAY + 1},
+        ]:
+            assert "repeat_" in await schedule_wake(ctx, "check", **(options | bad))
+        assert not calls
+        assert str(row.id) in await schedule_wake(ctx, "check", **options)
+        assert json.loads(calls[0].content) == options | {
+            "note": "check",
+            "channel_id": CHANNEL,
+        }
+        listing = await list_scheduled_wakes(ctx)
+        assert "86400 seconds" in listing and "3 runs left" in listing
+        assert row.due_at.isoformat() in listing and str(row.id) in listing
+        assert await api.due_wakes() == [due]
+        assert await api.claim_wake(due) == row
+        assert all(call.url.params["recurring"] == "true" for call in calls[1:])
+        await api.finish_wake(row, success=True)
+        assert dict(calls[-1].url.params) == {
+            "attempt": "1",
+            "success": "true",
+            "run_id": str(row.run_id),
+        }
+        assert "Cancelled" in await cancel_scheduled_wake(ctx, str(row.id))
+        assert calls[-1].url.path.endswith(str(row.id))
+        assert "Older servers" in await schedule_wake(ctx, "check", **options)
+        assert len(calls) == 7
+    finally:
+        await api.close()
+
+
+async def test_discord_checkpoints_shared_only_within_a_run():
+    guild = Guild()
+    await guild.blocked.refresh()
+    await guild.redis.set(ownership_key(GUILD), "external")
+    first = series()
+    retry = first.model_copy(update={"attempts": 2})
+    second = series(id=first.id, runs_left=2)
+    api = SimpleNamespace(
+        claim_wake=AsyncMock(side_effect=[first, retry, second]),
+        finish_wake=AsyncMock(),
+    )
+    journal = ActionJournal(guild.redis)
+    sent = []
+
+    async def process(batch):
+        if not await journal.completed(GUILD, batch.wake_id, "send:0"):
+            sent.append(batch.wake_id)
+            await journal.record(GUILD, batch.wake_id, "send:0", "message")
+        if batch.scheduled is first:
+            raise RuntimeError("interrupted after send")
+
+    worker = worker_for(guild, SimpleNamespace(process=process), api)
+    for row in (first, retry, second):
+        await worker._run_scheduled(GUILD, [route(row)], asyncio.Event())
+    assert sent == [str(first.run_id), str(second.run_id)]
+    assert [c.kwargs["success"] for c in api.finish_wake.await_args_list] == [
+        False,
+        True,
+        True,
+    ]
+
+
+@pytest.mark.parametrize("blocked", [True, False])
+async def test_worker_ends_series_if_channel_disabled_or_opt_out_races_claim(blocked):
+    guild = Guild()
+    member = "123456789012345678"
+    row = series(note=f"Follow up with <{member}:kai>")
+    guild.api.cancel_scheduled_wake = AsyncMock(return_value=True)
+    api = SimpleNamespace(
+        claim_wake=AsyncMock(return_value=row), finish_wake=AsyncMock()
+    )
+    await guild.redis.set(ownership_key(GUILD), "external")
+    process = await guild.worker()
+    try:
+        if blocked:
+            await guild.set_list(user_ids=[member])
+        else:
+            guild.api.list_enabled_channels = AsyncMock(return_value=[])
+        await worker_for(guild, process.runtime, api)._run_scheduled(
+            GUILD, [route(row)], asyncio.Event()
+        )
+        guild.api.cancel_scheduled_wake.assert_awaited_once_with(GUILD, row.id)
+        assert not process.model_calls
+        api.finish_wake.assert_awaited_once_with(row, success=True)
+    finally:
+        await process.stop()

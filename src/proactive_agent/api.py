@@ -81,7 +81,9 @@ class ApplicationAPI:
         return ScheduledWake.model_validate(response.json())
 
     async def list_scheduled_wakes(self, guild_id: str) -> list[ScheduledWake]:
-        response = await self._request("GET", f"{WAKES}/guilds/{guild_id}")
+        response = await self._request(
+            "GET", f"{WAKES}/guilds/{guild_id}", params={"recurring": True}
+        )
         return [
             w
             for row in response.json()
@@ -94,7 +96,10 @@ class ApplicationAPI:
 
     async def due_wakes(self, after: str = "") -> list[DueWake]:
         response = await self._request(
-            "POST", f"{WAKES}/due", params={"after": after}, allow_not_found=True
+            "POST",
+            f"{WAKES}/due",
+            params={"after": after, "recurring": True},
+            allow_not_found=True,
         )
         if response is None:  # Web hasn't rolled out v1 yet.
             return []
@@ -102,7 +107,9 @@ class ApplicationAPI:
 
     async def claim_wake(self, due: DueWake) -> ScheduledWake | None:
         response = await self._request(
-            "POST", f"{WAKES}/guilds/{due.guild_id}/{due.id}/claim"
+            "POST",
+            f"{WAKES}/guilds/{due.guild_id}/{due.id}/claim",
+            params={"recurring": True},
         )
         row = response.json()
         if row is None:
@@ -117,11 +124,14 @@ class ApplicationAPI:
         return wake
 
     async def finish_wake(self, wake: ScheduledWake, *, success: bool) -> None:
-        # A cancelled or purged claim is already settled (200 false).
+        # A stale retry, cancellation or purge is already settled (200 false).
+        params = {"attempt": wake.attempts, "success": success}
+        if wake.run_id is not None:
+            params["run_id"] = str(wake.run_id)
         await self._request(
             "POST",
             f"{WAKES}/guilds/{wake.guild_id}/{wake.id}/finish",
-            params={"attempt": wake.attempts, "success": success},
+            params=params,
         )
 
     async def get_history(self, guild_id: str) -> HistorySnapshot | None:

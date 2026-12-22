@@ -532,6 +532,8 @@ class GuildRuntime:
         if not enabled_channels or (
             scheduled and scheduled.channel_id not in enabled_channels
         ):
+            if scheduled and scheduled.run_id:
+                await self.api.cancel_scheduled_wake(self.guild_id, scheduled.id)
             return ActivationResult(
                 responses=[],
                 input_tokens=0,
@@ -740,6 +742,8 @@ class GuildRuntime:
 
         # A block-list refresh may have raced the application claim.
         if scheduled and names_blocked_user(scheduled.note, self.blocked_users):
+            if scheduled.run_id:
+                await self.api.cancel_scheduled_wake(self.guild_id, scheduled.id)
             return ActivationResult(
                 responses=[],
                 input_tokens=0,

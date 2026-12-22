@@ -190,7 +190,8 @@ class ProactiveWorker:
                             return
                         batch = WakeBatch(
                             guild_id=guild_id,
-                            wake_id=str(wake.id),
+                            # A retry shares Discord checkpoints only with its own run.
+                            wake_id=str(wake.run_id or wake.id),
                             ready_ids=[],
                             waking=[],
                             pending=[],
@@ -290,7 +291,12 @@ class ProactiveWorker:
             await process_task
             processed = True
             if scheduled:
-                await self._scheduled_api.finish_wake(scheduled, success=True)
+                try:
+                    await self._scheduled_api.finish_wake(scheduled, success=True)
+                except Exception:
+                    # A lost reply can mean the next run already exists.
+                    # Retry the same fenced finish, never report a failed run.
+                    await self._scheduled_api.finish_wake(scheduled, success=True)
             else:
                 await self._queue.acknowledge(batch)
             # The only line a healthy wake writes. Without it an idle
@@ -322,11 +328,8 @@ class ProactiveWorker:
                 exception_trace(error),
             )
             if scheduled:
-                # The API retires attempt three without retaining the note.
-                # Earlier attempts (including crashes) recover at lease expiry.
-                # If only the acknowledgement failed, retry that same
-                # idempotent completion instead of reporting a false failure.
-                await self._scheduled_api.finish_wake(scheduled, success=processed)
+                if not processed:
+                    await self._scheduled_api.finish_wake(scheduled, success=False)
                 return
             detail = exception_type_name(error)
             unavailable = isinstance(error, UnavailableRetriesExhausted)

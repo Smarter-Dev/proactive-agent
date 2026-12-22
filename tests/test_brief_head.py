@@ -456,7 +456,9 @@ def test_the_closing_guidance_is_in_the_system_prompt_not_each_brief():
     assert (
         "use set_watch_instruction with a TTL for new activity. "
         "For a specific time, use schedule_wake to check back even if the channel "
-        "stays quiet. List pending wakes first and avoid duplicates. Then finish with a "
+        "stays quiet. List pending wakes first and avoid duplicates. Default to once. "
+        "Use repeat_every_seconds only for genuinely regular checks. Cancel a series "
+        "when it stops being useful. Then finish with a "
         "one-sentence note on what you did and why."
     ) in prompt
     # The legacy single-channel brief still ends with it.
