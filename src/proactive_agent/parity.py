@@ -16,7 +16,6 @@ import pydantic_monty as monty
 
 from proactive_agent import web_fetch
 from proactive_agent.agent import (
-    BUDGET_EXHAUSTED,
     AgentDeps,
     build_kimi_agent,
     disabled_channel_error,
@@ -558,8 +557,8 @@ def _routed(tool):
     async def wrapper(ctx, channel_id: str, *args, **kwargs):
         if error := await disabled_channel_error(ctx.deps, channel_id):
             return error
-        if not ctx.deps.budget.try_spend():
-            return BUDGET_EXHAUSTED
+        if not ctx.deps.budget.try_spend(tool.__name__):
+            return ctx.deps.budget.refusal()
         routed_context = copy(ctx)
         routed_context.deps = copy(ctx.deps)
         routed_context.deps.channel_id = channel_id
@@ -594,8 +593,8 @@ def _routed(tool):
 def _budgeted(tool):
     @functools.wraps(tool)
     async def wrapper(ctx, *args, **kwargs):
-        if not ctx.deps.budget.try_spend():
-            return BUDGET_EXHAUSTED
+        if not ctx.deps.budget.try_spend(tool.__name__):
+            return ctx.deps.budget.refusal()
         return await tool(ctx, *args, **kwargs)
 
     return wrapper

@@ -294,7 +294,7 @@ class _FakeAgent:
     def __init__(self):
         self.started_from = None
 
-    async def run(self, brief, *, deps, message_history):
+    async def run(self, brief, *, deps, message_history, usage_limits):
         self.started_from = started_from = list(message_history or [])
         messages = [
             *self.started_from,

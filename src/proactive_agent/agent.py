@@ -55,7 +55,21 @@ from proactive_agent.usage_meter import UsageMeter, current_meter, metered, requ
 SUMMARIZE_THRESHOLD = 3000
 
 
-TOOL_CALL_LIMIT = 8
+TOOL_CALL_LIMIT = 100
+# Calls past the limit that only RESERVED_TOOLS may spend, so a wake that
+# used it up can still post, record or report what it has.
+TOOL_CALL_RESERVE = 3
+RESERVED_TOOLS = (
+    "send_channel_message",
+    "reply_to_message",
+    "create_file",
+    "edit_file",
+    "schedule_wake",
+)
+# Pydantic AI stops a run at 50 model requests by default, and a stopped run
+# sends nothing. One call per request must fit, with room for free tools,
+# refused calls and the final note.
+MODEL_REQUEST_LIMIT = TOOL_CALL_LIMIT + TOOL_CALL_RESERVE + 32
 MAX_SENDS_PER_WAKE = 2
 logger = logging.getLogger(__name__)
 
@@ -152,6 +166,10 @@ HISTORY_TOKEN_LIMIT = 100_000
 COMPACTION_KEEP_MESSAGES = 8
 
 BUDGET_EXHAUSTED = "Tool budget exhausted — wrap up with your final note now."
+RESERVE_ONLY = (
+    "Tool limit reached. Calls left: {left}, only for {tools}. Use them now to "
+    "post, record or report what you have, then finish with your final note."
+)
 # Discord caps messages at 2000 chars; dispatch splits anything up to
 # SUMMARIZE_THRESHOLD into two messages. Above that the send tools refuse so
 # the agent rewrites with its own context still in hand — the in-loop
@@ -172,13 +190,23 @@ MONITORING_MODES = ("active", "passive")
 @dataclass
 class ToolBudget:
     limit: int = TOOL_CALL_LIMIT
+    reserve: int = TOOL_CALL_RESERVE
     used: int = 0
 
-    def try_spend(self) -> bool:
-        if self.used >= self.limit:
+    def try_spend(self, tool_name: str = "") -> bool:
+        """Spend one call. Past the limit, only a RESERVED_TOOLS name can."""
+        reserve = self.reserve if tool_name in RESERVED_TOOLS else 0
+        if self.used >= self.limit + reserve:
             return False
         self.used += 1
         return True
+
+    def refusal(self) -> str:
+        """What a refused tool tells the agent it can still do."""
+        left = self.limit + self.reserve - self.used
+        if left <= 0:
+            return BUDGET_EXHAUSTED
+        return RESERVE_ONLY.format(left=left, tools=", ".join(RESERVED_TOOLS))
 
 
 @dataclass(kw_only=True)
@@ -396,7 +424,7 @@ def build_kimi_agent(
         if error := await disabled_channel_error(ctx.deps, channel_id):
             return error
         if not ctx.deps.budget.try_spend():
-            return BUDGET_EXHAUSTED
+            return ctx.deps.budget.refusal()
         env = await ctx.deps.channel_env(channel_id)
         message = env.lookup(message_id)
         if message is None:
@@ -416,7 +444,7 @@ def build_kimi_agent(
         if error := await disabled_channel_error(ctx.deps, channel_id):
             return error
         if not ctx.deps.budget.try_spend():
-            return BUDGET_EXHAUSTED
+            return ctx.deps.budget.refusal()
         env = await ctx.deps.channel_env(channel_id)
         return _ledgered_return(
             env.render_ledgered(env.history(limit, before_id=before_message_id))
@@ -435,7 +463,7 @@ def build_kimi_agent(
         if error := await disabled_channel_error(ctx.deps, channel_id):
             return error
         if not ctx.deps.budget.try_spend():
-            return BUDGET_EXHAUSTED
+            return ctx.deps.budget.refusal()
         env = await ctx.deps.channel_env(channel_id)
         messages = env.slice_around(around_message_id, radius=radius)
         if not messages:
@@ -460,8 +488,8 @@ def build_kimi_agent(
             error := await disabled_channel_error(ctx.deps, channel_id)
         ):
             return f"{error} {RECIPE_CHANNEL_HINT}"
-        if not ctx.deps.budget.try_spend():
-            return BUDGET_EXHAUSTED
+        if not ctx.deps.budget.try_spend("send_channel_message"):
+            return ctx.deps.budget.refusal()
         if len(ctx.deps.actions.sent) >= MAX_SENDS_PER_WAKE:
             return f"Send limit of {MAX_SENDS_PER_WAKE} per wake reached."
         if len(content) > SUMMARIZE_THRESHOLD:
@@ -484,8 +512,8 @@ def build_kimi_agent(
         """Reply to a specific channel message by id."""
         if error := await disabled_channel_error(ctx.deps, channel_id):
             return error
-        if not ctx.deps.budget.try_spend():
-            return BUDGET_EXHAUSTED
+        if not ctx.deps.budget.try_spend("reply_to_message"):
+            return ctx.deps.budget.refusal()
         if len(ctx.deps.actions.sent) >= MAX_SENDS_PER_WAKE:
             return f"Send limit of {MAX_SENDS_PER_WAKE} per wake reached."
         if (await ctx.deps.channel_env(channel_id)).lookup(message_id) is None:
@@ -515,7 +543,7 @@ def build_kimi_agent(
         if error := await disabled_channel_error(ctx.deps, channel_id):
             return error
         if not ctx.deps.budget.try_spend():
-            return BUDGET_EXHAUSTED
+            return ctx.deps.budget.refusal()
         if (await ctx.deps.channel_env(channel_id)).lookup(message_id) is None:
             return f"No message with id {message_id} is visible."
         ctx.deps.actions.reactions.append(
@@ -537,7 +565,7 @@ def build_kimi_agent(
         if error := await disabled_channel_error(ctx.deps, channel_id):
             return error
         if not ctx.deps.budget.try_spend():
-            return BUDGET_EXHAUSTED
+            return ctx.deps.budget.refusal()
         try:
             entry = ctx.deps.channel_instruction_store(channel_id).set_instruction(
                 instruction, ttl_seconds=max(1, ttl_minutes) * 60
@@ -558,7 +586,7 @@ def build_kimi_agent(
         if error := await disabled_channel_error(ctx.deps, channel_id):
             return error
         if not ctx.deps.budget.try_spend():
-            return BUDGET_EXHAUSTED
+            return ctx.deps.budget.refusal()
         store = ctx.deps.channel_instruction_store(channel_id)
         if store.clear_instruction(instruction_id):
             return f"Watch instruction {instruction_id} cleared."
@@ -573,7 +601,7 @@ def build_kimi_agent(
         if error := await disabled_channel_error(ctx.deps, channel_id):
             return error
         if not ctx.deps.budget.try_spend():
-            return BUDGET_EXHAUSTED
+            return ctx.deps.budget.refusal()
         entries = ctx.deps.channel_instruction_store(channel_id).entries
         if not entries:
             return "No active watch instructions."
@@ -609,7 +637,7 @@ def build_kimi_agent(
         if error := await disabled_channel_error(ctx.deps, channel_id):
             return error
         if not ctx.deps.budget.try_spend():
-            return BUDGET_EXHAUSTED
+            return ctx.deps.budget.refusal()
         if mode not in MONITORING_MODES:
             return f"Unknown mode {mode!r}; use one of {MONITORING_MODES}."
         if ctx.deps.request_mode is None:
@@ -662,7 +690,7 @@ def build_kimi_agent(
         if ctx.deps.close_post is None:
             return "Closing posts is not available here."
         if ctx.deps.budget.used >= ctx.deps.budget.limit:
-            return BUDGET_EXHAUSTED
+            return ctx.deps.budget.refusal()
         # Only a post actually locked spends the action.
         locked, result = await ctx.deps.close_post(channel_id, reason)
         if locked:
@@ -1453,7 +1481,11 @@ class KimiAgentRunner:
         metered_run = {"model": meter.wrap(model)} if isinstance(model, Model) else {}
         try:
             result = await self.agent.run(
-                brief, deps=deps, message_history=sent or None, **metered_run
+                brief,
+                deps=deps,
+                message_history=sent or None,
+                usage_limits=UsageLimits(request_limit=MODEL_REQUEST_LIMIT),
+                **metered_run,
             )
         except BaseException:
             for spent in meter.usage_by_model().values():
