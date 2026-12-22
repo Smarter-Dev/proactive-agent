@@ -92,6 +92,7 @@ class ApplicationAPI:
                 "Use relative paths without empty, . or .. segments or control characters.",
                 "Paths are limited to 200 characters.",
                 "File contents are limited to 20,000 characters.",
+                "That change can't be saved because the file would be too large. Use another file.",
                 "File contents cannot contain NUL.",
                 "At most 200 files per guild.",
                 "Cannot save this text.",

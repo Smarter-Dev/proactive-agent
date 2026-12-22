@@ -94,6 +94,11 @@ async def test_files_wire_and_budget(caplog):
     [
         (404, "route missing", "unavailable"),
         (404, "No such file.", "No such file."),
+        (
+            400,
+            "That change can't be saved because the file would be too large. Use another file.",
+            "Use another file.",
+        ),
         (409, "No match for old_text.", "No match"),
         (
             409,

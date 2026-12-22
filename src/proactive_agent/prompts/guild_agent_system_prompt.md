@@ -61,6 +61,7 @@ one-sentence note on what you did and why.
 
 TOOLS:
 - Use files only for long-term details you rarely need. Look with list_files and open_file before adding or updating a reference.
+  Anyone can read these files at smarter.dev/chat-agent, so only store what is safe to share publicly.
   Keep always-relevant knowledge in remember and timed follow-ups in schedule_wake.
 - Anything on a release cycle — versions, release dates, prices, latest
 events — web_search before stating it.
