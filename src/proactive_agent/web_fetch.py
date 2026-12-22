@@ -23,9 +23,9 @@ logger = logging.getLogger(__name__)
 # A Discord attachment link's query is a signature that opens the file.
 _SIGNED_QUERY = re.compile(r"(discordapp\.(?:com|net)/[^?\s\"]*)\?[^\s\"]*")
 
-# A backslash in a query escapes something like ``\u0026``; one before a quote
-# belongs to the text around the link.
-_QUERY_CHAR = r"""(?:[A-Za-z0-9_=&%.-]|\\(?!\\*["']))"""
+# A backslash counts only as part of an encoded ``&``; any other belongs to the
+# text around the link, as in an encoded newline or quote.
+_QUERY_CHAR = r"(?:[A-Za-z0-9_=&%.-]|\\+u0026)"
 
 _ATTACHMENT_SIGNATURE = re.compile(
     r"((?:cdn|media)\.discordapp\.(?:com|net)\.?(?::\d+)?/+"

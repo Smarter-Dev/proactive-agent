@@ -8,6 +8,7 @@ import asyncio
 import gzip
 import json
 import logging
+import time
 import zlib
 
 import httpcore
@@ -887,3 +888,24 @@ def test_stripping_a_quoted_link_keeps_encoded_json_whole(name):
         stripped = web_fetch.strip_link_signatures(encoded)
 
         assert json.loads(stripped) == {"text": f'see "{link}"'}
+
+
+@pytest.mark.parametrize("name", ["a.png", "my file.png"])
+@pytest.mark.parametrize("space", ["\n", "\t", "\r\n"])
+def test_stripping_keeps_the_text_after_a_link_in_encoded_json(name, space):
+    link = f"{HTTP_FILES}/{name}"
+    written = json.dumps({"text": f"{link}?ex=f&hm=abc123{space}Next line"})
+
+    stripped = web_fetch.strip_link_signatures(written)
+
+    assert json.loads(stripped) == {"text": f"{link}{space}Next line"}
+
+
+@pytest.mark.parametrize("query", ["", "hm=1", "a&hm="])
+def test_a_long_run_of_backslashes_is_stripped_quickly(query):
+    text = f"{HTTP_FILES}/a?{query}" + "\\" * 100_000
+
+    started = time.perf_counter()
+    web_fetch.strip_link_signatures(text)
+
+    assert time.perf_counter() - started < 1
