@@ -28,6 +28,7 @@ from proactive_agent.scheduled import (
     list_scheduled_wakes,
     schedule_wake,
 )
+from proactive_agent.sender import DiscordSender
 
 COMMON_UNICODE_EMOJIS = [
     "👍",
@@ -88,8 +89,10 @@ class GeneratedImage:
 @dataclass(kw_only=True)
 class ProactiveDeps(AgentDeps):
     guild_id: str
+    # Reads only; what members see goes through ``posts``.
     discord: Any
     api: Any
+    sender: DiscordSender | None = None
     channel_id: str = ""
     channel_name: str | None = None
     pending_images: list[GeneratedImage] = field(default_factory=list)
@@ -108,13 +111,21 @@ class ProactiveDeps(AgentDeps):
     # Anything with is_blocked(user_id); None blocks nobody (tests/evals).
     blocked_users: Any = None
 
+    @property
+    def posts(self) -> DiscordSender:
+        """Who posts for the agent; the existing bot when nobody was given."""
+        return self.sender or DiscordSender(self.discord)
+
 
 async def _post_status(ctx, text: str) -> None:
     if not ctx.deps.show_status:
         return
     try:
-        await ctx.deps.discord.send_message(
-            ctx.deps.channel_id, f"> -# {text}"[:2000], suppress_embeds=True
+        await ctx.deps.posts.send_message(
+            ctx.deps.channel_id,
+            f"> -# {text}"[:2000],
+            feature="status line",
+            suppress_embeds=True,
         )
     except Exception:
         pass
@@ -284,8 +295,8 @@ async def add_reaction(ctx, message_id: str, emoji: str) -> dict[str, Any]:
     if not cleaned:
         return {"ok": False, "error": "empty emoji"}
     try:
-        await ctx.deps.discord.add_reaction(
-            ctx.deps.channel_id, str(message_id), cleaned
+        await ctx.deps.posts.add_reaction(
+            ctx.deps.channel_id, str(message_id), cleaned, feature="reaction"
         )
         return {"ok": True}
     except Exception as error:

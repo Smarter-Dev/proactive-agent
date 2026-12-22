@@ -10,12 +10,18 @@ from unittest.mock import AsyncMock
 
 from proactive_agent.handler_lint import compiles, lint_script
 from proactive_agent.parity import run_code
+from proactive_agent.sender import DiscordSender
 
 
 def _ctx():
     discord = SimpleNamespace(send_message=AsyncMock())
     return SimpleNamespace(
-        deps=SimpleNamespace(discord=discord, channel_id="1", show_status=True)
+        deps=SimpleNamespace(
+            discord=discord,
+            posts=DiscordSender(discord),
+            channel_id="1",
+            show_status=True,
+        )
     )
 
 

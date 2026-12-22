@@ -170,6 +170,17 @@ The bot and worker must share Redis, the opaque `FHI1OT` (the Discord bot token)
 the existing `bot-api` permission. Rolling back is the reverse flag change;
 pending Redis wakes and persisted guild history remain available.
 
+### Posting as Qubit
+
+The agent reads with the existing bot's token and can post as a second Discord
+bot, Qubit, whose token is the opaque `VQ7K2D`. `QUBIT_USER_ID` names it.
+`QUBIT_SWITCHED_AT` (a time with a zone) makes it post everywhere, and
+`QUBIT_TEST_CHANNEL_IDS` (ids with commas between; threads by their own id)
+only there. With both empty the existing bot posts, as before. A send Qubit
+cannot make is logged at ERROR and never falls back to the existing bot; a 401
+or 403 is final for that send, and the wake's other sends go on. Reads and
+closing forum posts always use the existing bot.
+
 For an immediate per-guild rollback, remove the guild from
 `PROACTIVE_AGENT_EXTERNAL_GUILD_IDS`, add it to
 `PROACTIVE_AGENT_EMBEDDED_GUILD_IDS`, and redeploy the bot. Do not place a guild

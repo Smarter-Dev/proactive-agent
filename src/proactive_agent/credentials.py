@@ -53,6 +53,9 @@ CREDENTIALS: dict[str, CredentialSpec] = {
     "brave-search-api-key": CredentialSpec("AO6HUE"),
     "jina-api-key": CredentialSpec("IDNDWL"),
     "discord-bot-token": CredentialSpec("FHI1OT"),
+    # Qubit, the identity the agent posts as (sender.py). Optional: without it
+    # only sends switched to Qubit fail.
+    "qubit-bot-token": CredentialSpec("VQ7K2D"),
     "proactive-agent-api-key": CredentialSpec("FUC9HA"),
     # An optional proxy key for a LiteLLM endpoint (local development only).
     # Not in the production secret and not part of #482's table, so it has no
