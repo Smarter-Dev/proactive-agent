@@ -606,3 +606,192 @@ async def test_the_pdf_worker_gets_none_of_the_environment(monkeypatch, tmp_path
     monkeypatch.setenv("SECRET_FOR_TEST", "s3cret")
 
     assert await web_fetch.extract_pdf(b"", 100) == ("None", True)
+
+
+# -- Discord files never go to the page reader (#605) -----------------------
+
+HTTP_FILES = f"http://cdn.discordapp.com/attachments/{CHANNEL}/{ATTACHMENT}"
+
+
+async def read_attached(url, name):
+    """``web_read`` of a link whose message lists it, over plain HTTP so the
+    local server can answer; the tool's answer."""
+    discord = Discord([record(cat(url, name))])
+    wake = await Wake({"url": url}, discord=discord).run()
+    (answer,) = wake.returns()
+    content = answer.content
+    return json.loads(content) if isinstance(content, str) else content
+
+
+@pytest.mark.parametrize(
+    "name,content_type,body,expected",
+    [
+        ("notes.txt", "text/plain", b"ship on friday", "ship on friday"),
+        ("main.py", "application/octet-stream", b"print('hi')", "print('hi')"),
+        ("page.html", "text/html", b"<p>hello</p>", "<p>hello</p>"),
+        ("latin.txt", "text/plain", b"caf\xe9", "caf\ufffd"),
+        ("doc.pdf", "application/pdf", pdf("quarterly numbers"), "quarterly numbers"),
+        ("paper", "application/octet-stream", pdf("no extension"), "no extension"),
+    ],
+)
+async def test_an_attached_file_is_summarised_from_its_own_download(
+    web, name, content_type, body, expected
+):
+    path = f"/attachments/{CHANNEL}/{ATTACHMENT}/{name}"
+    web.serve(path, body, content_type=content_type)
+    url = f"{HTTP_FILES}/{name}?ex=ffffffff&is=1&hm=abc123"
+    content = await read_attached(url, name)
+
+    assert content["summary"].strip() == expected
+    assert content["title"] == name
+    assert "hm=" not in content["url"]
+    # One connection: the file's host, never the page reader.
+    assert web.requests == [("cdn.discordapp.com", url.split(".com", 1)[1])]
+    assert len(web.connected) == 1
+
+
+@pytest.mark.parametrize(
+    "name,content_type,body,kind",
+    [
+        ("photo", "image/png", picture(), "image"),
+        ("cat.png", "image/png", picture(), "image"),
+    ],
+)
+async def test_an_attached_picture_is_described(web, name, content_type, body, kind):
+    web.serve(
+        f"/attachments/{CHANNEL}/{ATTACHMENT}/{name}", body, content_type=content_type
+    )
+
+    content = await read_attached(f"{HTTP_FILES}/{name}?hm=1", name)
+
+    assert (content["kind"], content["summary"]) == (kind, "a red square")
+    assert len(web.connected) == 1
+
+
+@pytest.mark.parametrize(
+    "name,content_type,body",
+    [
+        ("a.zip", "application/zip", b"PK\x03\x04\0\0"),
+        ("a.mp4", "video/mp4", b"ftyp"),
+    ],
+)
+async def test_an_attached_file_with_no_text_says_so(web, name, content_type, body):
+    web.serve(
+        f"/attachments/{CHANNEL}/{ATTACHMENT}/{name}", body, content_type=content_type
+    )
+
+    content = await read_attached(f"{HTTP_FILES}/{name}?hm=1", name)
+
+    assert content["error"] == "unsupported"
+    assert len(web.connected) == 1
+
+
+@pytest.mark.parametrize("name", ["gone.txt", "gone.pdf", "gone"])
+async def test_an_expired_attachment_is_reported_not_passed_on(web, name):
+    content = await read_attached(f"{HTTP_FILES}/{name}?ex=1&is=1&hm=old", name)
+
+    assert content["error"] == "link_expired"
+    assert len(web.connected) == 1
+
+
+async def test_a_redirect_to_a_text_attachment_is_read_directly(web):
+    path = f"/attachments/{CHANNEL}/{ATTACHMENT}/notes.txt"
+    web.redirect("/short", f"{HTTP_FILES}/notes.txt?hm=1")
+    web.serve(path, b"ship on friday")
+    discord = Discord([record(cat(f"{HTTP_FILES}/notes.txt?hm=1", "notes.txt"))])
+
+    wake = await Wake({"url": web.url("/short")}, discord=discord).run()
+
+    (answer,) = wake.returns()
+    assert json.loads(answer.content)["summary"] == "ship on friday"
+    assert {host for host, _ in web.requests} == {"files.test", "cdn.discordapp.com"}
+    assert len(web.connected) == len(web.requests)
+
+
+async def test_a_redirect_that_dies_at_an_attachment_is_not_given_to_the_reader(
+    web, monkeypatch
+):
+    asked = []
+
+    async def reader(url):
+        asked.append(url)
+
+    monkeypatch.setattr(web_fetch, "fetch_via_jina", reader)
+    web.redirect("/short", f"{HTTP_FILES}/notes.txt?hm=1")
+    web.paths[f"/attachments/{CHANNEL}/{ATTACHMENT}/notes.txt"] = (
+        302,
+        {"location": "http://[broken"},
+        b"",
+    )
+    discord = Discord([record(cat(f"{HTTP_FILES}/notes.txt?hm=1", "notes.txt"))])
+
+    wake = await Wake({"url": web.url("/short")}, discord=discord).run()
+
+    (answer,) = wake.returns()
+    assert json.loads(answer.content)["error"] == "fetch_failed"
+    assert asked == []
+
+
+ODD_PROXIES = [
+    f"https://r.jina.ai/?url=https://{FILE}",
+    f"https://r.jina.ai/?url=https%3A%2F%2F{FILE}",
+    f"https://s.jina.ai/{FILE}",
+    f"https://S.JINA.AI./?q=https://{FILE}",
+    f"https://images-ext-1.discordapp.net/external/a/https//{FILE}",
+    "https://images-ext-1.discordapp.net/external/a/https/" + FILE.replace("/", "%2F"),
+    "https://r.jina.ai/" * 6 + f"https://{FILE}",
+    "https://r.jina.ai/https://" + FILE.replace("/", "%252F").replace(".", "%252E"),
+]
+
+
+@pytest.mark.parametrize("raw", [True, False])
+@pytest.mark.parametrize("url", ODD_PROXIES)
+async def test_an_oddly_wrapped_attachment_never_gets_past_the_block(web, url, raw):
+    wake = await Wake({"url": url, "raw": raw}, rules=Rules(KAI)).run()
+
+    (answer,) = wake.returns()
+    assert answer.content["error"] == "attachment_unavailable"
+    assert web.connected == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    ODD_PROXIES
+    + [
+        f"https://{FILE}?hm=1",
+        f"https://media.discordapp.net./attachments/{CHANNEL}/1/a.txt",
+        f"https://cdn.discordapp.com:443//x/..//ephemeral-attachments/{CHANNEL}/1/a",
+        f"https://translate.test/?u=https%3A%2F%2F{FILE}",
+        f"https://web.test/web/2026/https://{FILE}",
+    ],
+)
+async def test_the_page_reader_is_never_sent_an_attachment_link(web, url):
+    assert await web_fetch.fetch_via_jina(url) is None
+    assert web.connected == []
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        f"{HTTP_FILES}/my file.png?ex=f&is=1&hm=abc123",
+        f"{HTTP_FILES}/kai's (final) <v2>.png?hm=abc123",
+        f"{HTTP_FILES}/a b c.txt?ex=f&hm=abc123&",
+    ],
+)
+def test_a_signature_after_a_filename_with_spaces_is_stripped(written):
+    assert (
+        web_fetch.strip_link_signatures(f"see {written}\nand this")
+        == f"see {written.split('?')[0]}\nand this"
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"{HTTP_FILES}/a.png is that it? hm=1 maybe",
+        f"{HTTP_FILES}/a.png and https://example.com/?hm=1",
+        f"{HTTP_FILES}/a.png\nwhy?hm=1",
+    ],
+)
+def test_the_prose_after_a_link_is_left_alone(text):
+    assert web_fetch.strip_link_signatures(text) == text
