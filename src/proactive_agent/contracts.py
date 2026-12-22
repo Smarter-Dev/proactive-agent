@@ -13,6 +13,7 @@ from pydantic import (
     Field,
     StringConstraints,
     field_validator,
+    model_validator,
 )
 
 NotificationKind = Literal[
@@ -178,3 +179,15 @@ class ScheduledWake(DueWake):
     due_at: AwareDatetime
     note: str = Field(min_length=1, max_length=500)
     attempts: int = Field(ge=0, le=3)
+    repeat_every_seconds: int | None = Field(default=None, gt=0)
+    first_due_at: AwareDatetime | None = None
+    runs_left: int | None = Field(default=None, strict=True, gt=0)
+    run_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def complete_series(self):
+        fields = (self.repeat_every_seconds, self.first_due_at, self.run_id)
+        if any(fields) or self.runs_left is not None:
+            if not all(fields) or "runs_left" not in self.model_fields_set:
+                raise ValueError("Incomplete recurring wake")
+        return self
