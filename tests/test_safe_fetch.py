@@ -1,0 +1,492 @@
+"""``web_read``'s fetching, run through the real code (#603).
+
+Only two things are stood in for: DNS, and the last step of the TCP connect,
+which sends a made-up public address to a server on this machine.
+"""
+
+import asyncio
+import gzip
+import json
+import logging
+import zlib
+
+import httpcore
+import pytest
+from test_attachments import (
+    ATTACHMENT,
+    CHANNEL,
+    KAI,
+    UNSIGNED,
+    Discord,
+    Rules,
+    Wake,
+    cat,
+    pdf,
+    picture,
+    record,
+)
+
+from proactive_agent import safe_fetch, web_fetch, web_read_sources
+from proactive_agent.optout_gate import scrub_history
+from proactive_agent.safe_fetch import FetchRefused
+from proactive_agent.transcript import BLOCKED_LINE
+
+PUBLIC = "93.184.216.34"
+ATTACHMENT_PATH = f"/attachments/{CHANNEL}/{ATTACHMENT}/cat.png"
+SIGNED = f"{UNSIGNED}?ex=ffffffff&is=1&hm=abc123"
+
+
+class Web:
+    """One local server that every public name resolves to."""
+
+    def __init__(self):
+        self.hosts: dict[str, list[str]] = {}
+        # path -> (status, headers, body)
+        self.paths: dict[str, tuple[int, dict, bytes]] = {}
+        self.requests: list[tuple[str, str]] = []
+        self.connected: list[str] = []
+        self.sent = 0
+        self.port = 0
+
+    def serve(self, path, body=b"", status=200, content_type="text/plain", **headers):
+        headers = {name.replace("_", "-"): value for name, value in headers.items()}
+        headers["content-type"] = content_type
+        self.paths[path] = (status, headers, body)
+
+    def redirect(self, path, to):
+        self.paths[path] = (302, {"location": to}, b"")
+
+    def url(self, path, host="files.test"):
+        return f"http://{host}{path}"
+
+    async def handle(self, reader, writer):
+        head = (await reader.readuntil(b"\r\n\r\n")).decode().split("\r\n")
+        path = head[0].split(" ")[1]
+        host = next(line[6:] for line in head if line.lower().startswith("host: "))
+        self.requests.append((host, path))
+        status, headers, body = self.paths.get(path.split("?")[0], (404, {}, b""))
+        lines = [f"HTTP/1.1 {status} x", "connection: close"]
+        lines += [f"{name}: {value}" for name, value in headers.items()]
+        try:
+            writer.write(("\r\n".join(lines) + "\r\n\r\n").encode())
+            for start in range(0, len(body), 65536):
+                writer.write(body[start : start + 65536])
+                await writer.drain()
+                self.sent += 65536
+            writer.close()
+        except ConnectionError:
+            pass
+
+
+@pytest.fixture
+async def web(monkeypatch):
+    site = Web()
+    server = await asyncio.start_server(site.handle, "127.0.0.1", 0)
+    site.port = server.sockets[0].getsockname()[1]
+
+    async def resolve(host, _port):
+        if host in site.hosts:
+            return site.hosts[host]
+        if host[0].isdigit() or ":" in host:
+            return [host]
+        return [PUBLIC]
+
+    connect = httpcore.AnyIOBackend.connect_tcp
+
+    async def connect_tcp(self, host, port, **kwargs):
+        site.connected.append(host)
+        assert host == PUBLIC, f"connected to {host}"
+        return await connect(self, "127.0.0.1", site.port, **kwargs)
+
+    monkeypatch.setattr(safe_fetch, "resolve", resolve)
+    monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", connect_tcp)
+    yield site
+    server.close()
+
+
+# -- Addresses --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "127.0.0.1",
+        "10.245.0.1",
+        "172.16.3.4",
+        "192.168.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "0.0.0.0",
+        "224.0.0.1",
+        "::1",
+        "::",
+        "fe80::1%eth0",
+        "fd00::1",
+        "::ffff:10.0.0.1",
+        "::10.0.0.1",
+        "64:ff9b::a00:1",
+        "2002:a00:1::",
+    ],
+)
+def test_addresses_that_are_not_public(address):
+    assert not safe_fetch.is_public_address(address)
+
+
+@pytest.mark.parametrize("address", [PUBLIC, "8.8.8.8", "2606:4700::1111"])
+def test_addresses_that_are(address):
+    assert safe_fetch.is_public_address(address)
+
+
+async def test_the_checked_address_is_the_one_connected_to(web):
+    web.serve("/a", b"hello")
+
+    fetched = await web_fetch.fetch_bytes(web.url("/a"))
+
+    assert fetched.data == b"hello"
+    assert web.connected == [PUBLIC]
+    assert web.requests == [("files.test", "/a")]
+
+
+@pytest.mark.parametrize(
+    "addresses", [["10.0.0.5"], [PUBLIC, "127.0.0.1"], ["fd00::2"]]
+)
+async def test_a_name_with_any_private_address_is_refused(web, addresses):
+    web.hosts["inside.test"] = addresses
+
+    for fetch in (web_fetch.fetch_bytes, web_fetch.fetch_pdf_text):
+        with pytest.raises(FetchRefused) as refused:
+            await fetch(web.url("/a.pdf", "inside.test"))
+        assert refused.value.code == "blocked_address"
+    assert web.connected == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:8000/a",
+        "http://[::1]/a",
+        "http://169.254.169.254/latest/meta-data",
+        "file:///etc/passwd",
+        "ftp://files.test/a",
+        "http://user:pw@files.test/a",
+    ],
+)
+async def test_links_that_are_never_opened(web, url):
+    with pytest.raises(FetchRefused):
+        await web_fetch.fetch_bytes(url)
+    assert web.connected == []
+
+
+@pytest.mark.parametrize("raw", [True, False])
+@pytest.mark.parametrize("path", ["/go", "/go.png", "/go.pdf"])
+async def test_a_redirect_inward_is_refused(web, raw, path):
+    web.hosts["website"] = ["10.245.3.9"]
+    web.redirect(path, "http://website:8000/secret")
+    web.serve("/secret", b"internal")
+
+    wake = await Wake({"url": web.url(path), "raw": raw}).run()
+
+    (answer,) = wake.returns()
+    assert answer.content["error"] == "blocked_address"
+    assert web.requests == [("files.test", path)]
+
+
+async def test_redirects_are_followed_and_counted(web):
+    web.redirect("/a", "/b")
+    web.serve("/b", b"there")
+    web.redirect("/loop", "/loop")
+
+    fetched = await web_fetch.fetch_bytes(web.url("/a"))
+
+    assert (fetched.url, fetched.data) == (web.url("/b"), b"there")
+    with pytest.raises(FetchRefused) as refused:
+        await web_fetch.fetch_bytes(web.url("/loop"))
+    assert refused.value.code == "too_many_redirects"
+
+
+# -- Attachments behind other links -----------------------------------------
+
+
+@pytest.mark.parametrize(
+    "spelled",
+    [
+        UNSIGNED,
+        UNSIGNED.replace("/attachments", "//attachments"),
+        UNSIGNED.replace("/attachments", "/x/../attachments"),
+        UNSIGNED.replace("/attachments", "/%61ttachments"),
+        UNSIGNED.replace("/attachments/", "/attachments%2F"),
+        UNSIGNED.replace("cdn.discordapp.com", "CDN.discordapp.com.:443"),
+    ],
+)
+def test_one_file_however_the_link_is_spelled(spelled):
+    assert web_read_sources.discord_attachment(spelled) == (CHANNEL, ATTACHMENT)
+    assert web_read_sources.canonical_attachment_url(spelled) == UNSIGNED
+
+
+@pytest.mark.parametrize("raw", [True, False])
+@pytest.mark.parametrize("path", ["/short", "/short.png"])
+async def test_a_redirect_to_a_blocked_members_file_is_not_downloaded(
+    web, raw, path, caplog
+):
+    caplog.set_level(logging.INFO)
+    web.redirect(
+        path,
+        f"http://cdn.discordapp.com//attachments/{CHANNEL}"
+        f"/{ATTACHMENT}/cat.png?ex=ffffffff&hm=abc123",
+    )
+    web.serve(ATTACHMENT_PATH, picture(), content_type="image/png")
+
+    wake = await Wake({"url": web.url(path), "raw": raw}, rules=Rules(KAI)).run()
+
+    (answer,) = wake.returns()
+    assert answer.content["error"] == "attachment_unavailable"
+    assert web.requests == [("files.test", path)]
+    refusals = [r.getMessage() for r in caplog.records if "refused an" in r.message]
+    assert len(refusals) == 1
+    assert "cat" not in refusals[0] and "http" not in refusals[0]
+
+
+async def test_the_page_readers_own_redirect_is_checked(web, monkeypatch):
+    web.serve("/page", b"<html>", content_type="text/html")
+
+    async def reader(url):
+        return {"title": "", "content": "their file", "url": UNSIGNED}
+
+    monkeypatch.setattr(web_fetch, "fetch_via_jina", reader)
+
+    for raw in (True, False):
+        wake = await Wake({"url": web.url("/page"), "raw": raw}, rules=Rules(KAI)).run()
+        (answer,) = wake.returns()
+        assert answer.content["error"] == "attachment_unavailable"
+
+
+async def test_a_redirect_to_a_visible_file_is_that_members_read(web):
+    web.redirect("/short", SIGNED.replace("https", "http"))
+    web.serve(ATTACHMENT_PATH, picture(), content_type="image/png")
+    fresh = SIGNED.replace("https", "http")
+    discord = Discord([record(cat(fresh))])
+
+    wake = await Wake({"url": web.url("/short"), "raw": True}, discord=discord).run()
+
+    (shown,) = wake.returns()
+    assert shown.files
+    assert BLOCKED_LINE not in json.dumps(scrub_history(wake.dumped(), Rules(NOBODY)))
+    assert BLOCKED_LINE in json.dumps(scrub_history(wake.dumped(), Rules(KAI)))
+
+
+NOBODY = "999999999999999999"
+
+
+async def test_a_file_with_no_message_is_withheld_once_anyone_opts_out(web):
+    web.redirect("/short", f"http://cdn.discordapp.com{ATTACHMENT_PATH}?hm=abc123")
+    web.serve(ATTACHMENT_PATH, b"whose notes", content_type="text/plain")
+
+    wake = await Wake(
+        {"url": web.url("/short"), "raw": False}, discord=Discord([])
+    ).run()
+
+    (kept,) = wake.returns(wake.runner.history)
+    assert kept.metadata["message_privacy"]["segments"][0]["unverified"] is True
+
+
+# -- Saved history ------------------------------------------------------------
+
+
+async def test_history_keeps_links_unsigned(web):
+    web.serve("/p", f"see {SIGNED}) ok".encode(), content_type="text/html")
+    discord = Discord([record(cat(SIGNED.replace("https", "http")))])
+    web.serve(ATTACHMENT_PATH, picture(), content_type="image/png")
+
+    wake = await Wake({"url": SIGNED.replace("https", "http")}, discord=discord).run()
+
+    stored = json.dumps(wake.dumped())
+    assert "hm=" not in stored
+    assert ATTACHMENT_PATH in stored
+    # Opening the bare link again signs it through the message.
+    assert web_read_sources.discord_attachment(UNSIGNED) == (CHANNEL, ATTACHMENT)
+
+
+def test_signatures_are_stripped_from_transcript_lines():
+    line = f"[attachment: a.png, url={SIGNED}] and {SIGNED}"
+
+    assert web_fetch.strip_link_signatures(line) == (
+        f"[attachment: a.png, url={UNSIGNED}] and {UNSIGNED}"
+    )
+    other = "https://example.com/a?hm=1"
+    assert web_fetch.strip_link_signatures(other) == other
+
+
+# -- Size -----------------------------------------------------------------------
+
+
+async def test_a_body_is_read_no_further_than_the_cap(web):
+    web.serve("/big", b"a" * 3_000_000)
+
+    with pytest.raises(FetchRefused) as refused:
+        await web_fetch.fetch_bytes(web.url("/big"), max_bytes=100_000)
+
+    assert refused.value.code == "too_large"
+
+
+@pytest.mark.parametrize(
+    ("encoding", "packed"),
+    [
+        ("gzip", gzip.compress(b"\0" * 200_000_000, 9)),
+        ("deflate", zlib.compress(b"\0" * 200_000_000, 9)),
+    ],
+    ids=["gzip", "deflate"],
+)
+async def test_a_small_compressed_body_cannot_expand_past_the_cap(
+    web, encoding, packed, monkeypatch
+):
+    expanded: list[int] = []
+    real = zlib.decompressobj
+
+    class Counting:
+        def __init__(self, *args):
+            self.inner = real(*args)
+
+        def decompress(self, chunk, limit=0):
+            out = self.inner.decompress(chunk, limit)
+            expanded.append(len(out))
+            return out
+
+        eof = property(lambda self: self.inner.eof)
+        unused_data = property(lambda self: self.inner.unused_data)
+
+    monkeypatch.setattr(safe_fetch.zlib, "decompressobj", Counting)
+    web.serve("/bomb", packed, content_encoding=encoding)
+
+    with pytest.raises(FetchRefused) as refused:
+        await web_fetch.fetch_bytes(web.url("/bomb"), max_bytes=1_000_000)
+
+    assert refused.value.code == "too_large"
+    assert sum(expanded) == 1_000_001
+
+
+async def test_ordinary_compression_still_reads(web):
+    web.serve("/a", gzip.compress(b"hello"), content_encoding="gzip")
+
+    assert (await web_fetch.fetch_bytes(web.url("/a"))).data == b"hello"
+
+
+async def test_every_gzip_member_is_read(web):
+    packed = gzip.compress(b"one ") + gzip.compress(b"two")
+    web.serve("/a", packed, content_encoding="gzip")
+
+    assert (await web_fetch.fetch_bytes(web.url("/a"))).data == b"one two"
+
+
+@pytest.mark.parametrize("raw", [True, False])
+async def test_an_unwalked_link_is_not_given_to_the_reader_under_rules(
+    web, raw, monkeypatch
+):
+    asked = []
+
+    async def reader(url):
+        asked.append(url)
+
+    monkeypatch.setattr(web_fetch, "fetch_via_jina", reader)
+    web.paths["/dead"] = (302, {"location": "http://[broken"}, b"")
+
+    wake = await Wake({"url": web.url("/dead"), "raw": raw}, rules=Rules(KAI)).run()
+
+    (answer,) = wake.returns()
+    assert answer.content["error"] == "fetch_failed"
+    assert asked == []
+
+
+async def test_an_image_with_too_many_pixels_is_not_decoded(web, monkeypatch):
+    monkeypatch.setattr(web_read_sources, "RAW_IMAGE_PIXELS", 100)
+    web.serve("/a.png", picture(20, 20), content_type="image/png")
+
+    with pytest.raises(web_read_sources.RawReadError, match="limited to 100 pixels"):
+        await web_read_sources.read_raw(web.url("/a.png"))
+
+
+async def test_files_are_taken_in_one_at_a_time(web, monkeypatch):
+    web.serve("/a.png", picture(), content_type="image/png")
+    held, most = [], []
+    real = web_fetch.fetch_bytes
+
+    async def fetch_bytes(url, **kwargs):
+        held.append(url)
+        most.append(len(held))
+        await asyncio.sleep(0.02)
+        try:
+            return await real(url, **kwargs)
+        finally:
+            held.pop()
+
+    monkeypatch.setattr(web_fetch, "fetch_bytes", fetch_bytes)
+
+    await asyncio.gather(
+        *[web_read_sources.read_raw(web.url("/a.png")) for _ in range(4)]
+    )
+
+    assert max(most) == 1
+
+
+async def test_the_image_allowance_is_checked_before_downloading(web):
+    web.serve("/a.png", picture(), content_type="image/png")
+    most = web_read_sources.RAW_IMAGES_PER_WAKE
+
+    wake = await Wake(*[{"url": web.url("/a.png"), "raw": True}] * (most + 2)).run()
+
+    assert wake.returns()[-1].content["error"] == "raw_limit"
+    assert len(web.requests) == most
+
+
+async def test_a_wake_starts_a_bounded_number_of_raw_downloads(web):
+    most = web_read_sources.RAW_FETCHES_PER_WAKE
+    web.serve("/z", b"PK\0\1", content_type="application/zip")
+
+    wake = await Wake(*[{"url": web.url("/z"), "raw": True}] * (most + 1)).run()
+
+    assert wake.returns()[-1].content["error"] == "raw_limit"
+    assert len(web.requests) == most
+
+
+# -- PDFs ---------------------------------------------------------------------
+
+
+async def test_a_pdf_is_read_in_its_own_process(web):
+    web.serve("/a.pdf", pdf("from the pdf"), content_type="application/pdf")
+
+    assert await web_fetch.fetch_pdf_text(web.url("/a.pdf")) == "from the pdf"
+    read = await web_read_sources.read_raw(web.url("/a.pdf"))
+    assert read.text == "from the pdf"
+
+
+@pytest.mark.parametrize("limit", ["MEMORY_BYTES", "CPU_SECONDS"])
+async def test_a_pdf_past_its_limits_is_given_up(web, limit, tmp_path, monkeypatch):
+    """The real worker with a tiny limit, so the parser cannot finish."""
+    source = web_fetch._PDF_WORKER.read_text()
+    tiny = {"MEMORY_BYTES": "20 * 1024 * 1024", "CPU_SECONDS": "0"}[limit]
+    line = next(x for x in source.splitlines() if x.startswith(f"{limit} = "))
+    worker = tmp_path / "worker.py"
+    worker.write_text(source.replace(line, f"{limit} = {tiny}"))
+    monkeypatch.setattr(web_fetch, "_PDF_WORKER", worker)
+
+    assert await web_fetch.extract_pdf(pdf("x"), 100) is None
+
+
+async def test_a_slow_pdf_is_killed(monkeypatch, tmp_path):
+    worker = tmp_path / "worker.py"
+    worker.write_text("import time; time.sleep(60)")
+    monkeypatch.setattr(web_fetch, "_PDF_WORKER", worker)
+    monkeypatch.setattr(web_fetch, "_PDF_SECONDS", 0.2)
+
+    assert await web_fetch.extract_pdf(pdf("x"), 100) is None
+
+
+async def test_the_pdf_worker_gets_none_of_the_environment(monkeypatch, tmp_path):
+    worker = tmp_path / "worker.py"
+    worker.write_text(
+        "import json, os; print(json.dumps("
+        "{'text': str(os.environ.get('SECRET_FOR_TEST')), 'complete': True}))"
+    )
+    monkeypatch.setattr(web_fetch, "_PDF_WORKER", worker)
+    monkeypatch.setenv("SECRET_FOR_TEST", "s3cret")
+
+    assert await web_fetch.extract_pdf(b"", 100) == ("None", True)

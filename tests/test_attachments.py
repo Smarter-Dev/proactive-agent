@@ -33,6 +33,7 @@ from proactive_agent.environment import ChannelEnvironment, InstructionStore
 from proactive_agent.optout_gate import scrub_history
 from proactive_agent.parity import ProactiveDeps, build_proactive_agent
 from proactive_agent.purge import history_needs_no_fold
+from proactive_agent.safe_fetch import Fetched
 from proactive_agent.transcript import BLOCKED_LINE, render_transcript_line
 from proactive_agent.types import BlockedMessage, ChannelMessage
 
@@ -215,9 +216,14 @@ def web(monkeypatch):
     pages: dict[str, str] = {}
     fetched: list[str] = []
 
-    async def fetch_bytes(url, **_kwargs):
+    async def fetch_bytes(url, *, gate=None, **_kwargs):
+        url = url if gate is None else await gate(url)
         fetched.append(url)
-        return files.get(url.split("?")[0])
+        found = files.get(url.split("?")[0])
+        return None if found is None else Fetched(url, 200, found[1], found[0])
+
+    async def follow_redirects(url, *, gate):
+        return await gate(url)
 
     async def fetch_via_jina(url):
         fetched.append(url)
@@ -226,6 +232,7 @@ def web(monkeypatch):
 
     monkeypatch.setattr(web_fetch, "fetch_bytes", fetch_bytes)
     monkeypatch.setattr(web_fetch, "fetch_via_jina", fetch_via_jina)
+    monkeypatch.setattr(web_fetch, "follow_redirects", follow_redirects)
 
     class Web:
         pass
@@ -396,7 +403,10 @@ async def test_raw_text_is_whole_or_an_error_with_size_and_limit(web):
     ).run()
 
     fits, over = wake.returns()
-    assert fits.content.endswith("\n\n" + "a" * limit)
+    end = fits.content.rsplit("\n\n", 1)[1]
+    assert end.startswith("[end of fetched text ")
+    assert fits.content.count(end) == 2
+    assert fits.content.endswith(f"\n\n{'a' * limit}\n\n{end}")
     assert over.content["error"] == "too_long"
     assert "40,001" in over.content["detail"]
     assert "40,000" in over.content["detail"]
