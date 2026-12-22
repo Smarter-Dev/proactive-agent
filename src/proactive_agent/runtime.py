@@ -516,7 +516,14 @@ class GuildRuntime:
             for channel_id in dict.fromkeys(channel_ids):
                 if channel_id in enabled_channels or channel_id in forums:
                     continue
-                admitted = await self._thread_of_enabled(channel_id, forums, parents)
+                admitted = await self._thread_of_enabled(
+                    channel_id,
+                    forums,
+                    parents,
+                    retry_transient=(
+                        scheduled is not None and channel_id == scheduled.channel_id
+                    ),
+                )
                 if admitted is None:
                     continue
                 forum_id, label = admitted
@@ -1294,9 +1301,12 @@ class GuildRuntime:
                 watch_addendum=stored,
             )
 
-    async def _thread_parent(self, channel_id: str) -> tuple[str | None, dict | None]:
+    async def _thread_parent(
+        self, channel_id: str, *, retry_transient: bool = False
+    ) -> tuple[str | None, dict | None]:
         """The channel this one is a thread of, and the thread; (None, None)
-        when it is not a thread or Discord would not say."""
+        when it is not a thread or Discord would not say. A scheduled target
+        propagates transient failures to the worker for a later attempt."""
         if channel_id in self.thread_parents:
             self.thread_parents.move_to_end(channel_id)
             if self.thread_parents[channel_id] is None:
@@ -1304,9 +1314,16 @@ class GuildRuntime:
         try:
             post = await self.discord.channel(channel_id)
         except DiscordRESTError as error:
+            # Skipping the scheduled target would acknowledge the run. Let
+            # the worker fail this attempt instead, before calling the model.
+            status = error.status_code
+            if retry_transient and (
+                status is None or status in (408, 429) or 500 <= status < 600
+            ):
+                raise
             # Gone for good; a refusal (403) can be undone by a permission
             # change, so it is asked again next time.
-            if error.status_code == 404:
+            if status == 404:
                 self._remember_thread_parent(channel_id, None)
             return None, None
         if channel_id not in self.thread_parents:
@@ -1403,13 +1420,20 @@ class GuildRuntime:
             self.thread_parents.popitem(last=False)
 
     async def _thread_of_enabled(
-        self, channel_id: str, forums: dict[str, dict], parents: dict[str, dict]
+        self,
+        channel_id: str,
+        forums: dict[str, dict],
+        parents: dict[str, dict],
+        *,
+        retry_transient: bool = False,
     ) -> tuple[str, str] | None:
         """(parent id, label) when the channel is a post of an enabled forum
         or a thread of an enabled text or announcement channel (``parents``:
         the enabled rows by id, forums included) and has no settings row of
         its own saying off."""
-        parent_id, post = await self._thread_parent(channel_id)
+        parent_id, post = await self._thread_parent(
+            channel_id, retry_transient=retry_transient
+        )
         if parent_id not in parents:
             return None
         own = await self.api.get_channel_settings(self.guild_id, channel_id)

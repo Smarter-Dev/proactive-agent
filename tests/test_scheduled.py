@@ -10,7 +10,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from pydantic import ValidationError
-from worker_harness import CHANNEL, GUILD, Guild
+from worker_harness import CHANNEL, GUILD, Guild, WorkerDiscord
 
 from proactive_agent.api import ApplicationAPI, ApplicationAPIError
 from proactive_agent.contracts import DueWake, ScheduledWake
@@ -433,5 +433,98 @@ async def test_worker_skips_disabled_channel_and_cancels_on_opt_out(blocked):
             guild.api.cancel_scheduled_wake.assert_not_awaited()
         assert not process.model_calls
         api.finish_wake.assert_awaited_once_with(row, success=True)
+    finally:
+        await process.stop()
+
+
+@pytest.mark.parametrize("kind", ["once", "open", "counted", "last"])
+@pytest.mark.parametrize(
+    "outcomes,finishes",
+    [
+        ((503, 200), (False, True)),
+        ((503, 503, 503), (False, False, False)),
+        ((404,), (True,)),
+        ((403,), (True,)),
+        ((408, 200), (False, True)),
+        ((429, 200), (False, True)),
+        ((httpx.ReadTimeout, 200), (False, True)),
+        ((httpx.ConnectError, 200), (False, True)),
+    ],
+    ids=[
+        "recover",
+        "exhausted",
+        "gone",
+        "forbidden",
+        "http-timeout",
+        "rate-limit",
+        "read-timeout",
+        "connect",
+    ],
+)
+async def test_scheduled_thread_lookup_attempts(
+    kind, outcomes, finishes, monkeypatch, caplog
+):
+    thread = "731234567890123456"
+    member = "841234567890123456"
+    note = f"Check the private build result for <{member}:kai>"
+    if kind == "once":
+        row = reminder(channel_id=thread, note=note)
+    else:
+        row = series(
+            channel_id=thread,
+            note=note,
+            runs_left={"open": None, "counted": 3, "last": 1}[kind],
+        )
+    claims = [
+        row.model_copy(update={"attempts": i}) for i in range(1, len(outcomes) + 1)
+    ]
+    api = SimpleNamespace(
+        claim_wake=AsyncMock(side_effect=claims), finish_wake=AsyncMock()
+    )
+    guild = Guild()
+    guild.api.get_channel_settings = AsyncMock(return_value=None)
+    await guild.redis.set(ownership_key(GUILD), "external")
+    original = WorkerDiscord.handler
+    lookups = []
+
+    def handler(server, request):
+        if request.url.path != f"/api/v10/channels/{thread}":
+            return original(server, request)
+        lookups.append(outcome)
+        if outcome == 200:
+            return httpx.Response(
+                200,
+                json={
+                    "id": thread,
+                    "type": 11,
+                    "parent_id": CHANNEL,
+                    "name": "build",
+                    "owner_id": member,
+                },
+            )
+        if isinstance(outcome, int):
+            return httpx.Response(outcome, json={"message": note, "retry_after": 0})
+        raise outcome(note, request=request)
+
+    monkeypatch.setattr(WorkerDiscord, "handler", handler)
+    caplog.set_level("INFO")
+    process = await guild.worker()
+    worker = worker_for(guild, process.runtime, api)
+    try:
+        for attempt, (outcome, success) in enumerate(
+            zip(outcomes, finishes, strict=True), 1
+        ):
+            # Each dispatch simulates the next claim after lease expiry.
+            lookups.clear()
+            await worker._run_scheduled(GUILD, [route(row)], asyncio.Event())
+            assert lookups == [outcome] * (4 if outcome == 429 else 1)
+            assert api.finish_wake.await_count == attempt
+            api.finish_wake.assert_awaited_with(claims[attempt - 1], success=success)
+            assert len(process.model_calls) == int(outcome == 200)
+            assert (thread in process.runtime.thread_parents) == (outcome in (200, 404))
+        if not finishes[0]:
+            assert "DiscordRESTError" in caplog.text
+        assert "private build result" not in caplog.text
+        assert member not in caplog.text
     finally:
         await process.stop()
