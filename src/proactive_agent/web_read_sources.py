@@ -326,13 +326,16 @@ async def read_raw(url: str, gate: safe_fetch.Gate | None = None) -> RawContent:
     async with safe_fetch.heavy_slot():
         fetched = await web_fetch.fetch_bytes(url, gate=gate)
         if fetched is None:
-            if discord_attachment(url) is not None:
+            # A redirect may have led to an attachment before the failure.
+            if discord_attachment(url) is not None or getattr(
+                gate, "saw_attachment", False
+            ):
                 raise RawReadError("fetch_failed", "The file could not be downloaded.")
             # The page reader may manage a server this can't, but with a
             # restriction in force it only gets a link whose hops were seen.
             if getattr(gate, "restricted", False):
                 walked = await web_fetch.follow_redirects(url, gate=gate)
-                if walked is None:
+                if walked is None or gate.saw_attachment:
                     raise RawReadError("fetch_failed", "The page could not be fetched.")
             return await _page(url, gate)
         data, final = fetched.data, fetched.url

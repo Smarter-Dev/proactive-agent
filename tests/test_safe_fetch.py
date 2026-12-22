@@ -732,6 +732,84 @@ async def test_a_redirect_that_dies_at_an_attachment_is_not_given_to_the_reader(
     assert asked == []
 
 
+@pytest.mark.parametrize("rules", [None, Rules(KAI)])
+@pytest.mark.parametrize("status", [403, 500])
+@pytest.mark.parametrize("raw", [True, False])
+async def test_a_failed_download_behind_a_short_link_is_not_given_to_the_reader(
+    web, monkeypatch, raw, status, rules
+):
+    asked = []
+
+    async def reader(url):
+        asked.append(url)
+
+    monkeypatch.setattr(web_fetch, "fetch_via_jina", reader)
+    web.redirect("/short", f"{HTTP_FILES}/notes.txt?hm=1")
+    web.serve(f"/attachments/{CHANNEL}/{ATTACHMENT}/notes.txt", b"", status=status)
+    discord = Discord([record(cat(f"{HTTP_FILES}/notes.txt", "notes.txt"))])
+
+    await Wake(
+        {"url": web.url("/short"), "raw": raw}, discord=discord, rules=rules
+    ).run()
+
+    assert asked == []
+
+
+async def test_an_attachment_first_seen_by_the_redirect_walk_stops_the_reader(
+    web, monkeypatch
+):
+    asked = []
+
+    async def reader(url):
+        asked.append(url)
+
+    async def no_answer(url, **kwargs):
+        return None
+
+    monkeypatch.setattr(web_fetch, "fetch_via_jina", reader)
+    monkeypatch.setattr(web_fetch, "fetch_bytes", no_answer)
+    web.redirect("/short", f"{HTTP_FILES}/notes.txt?hm=1")
+    web.serve(f"/attachments/{CHANNEL}/{ATTACHMENT}/notes.txt", b"hi")
+    discord = Discord([record(cat(f"{HTTP_FILES}/notes.txt", "notes.txt"))])
+
+    await Wake(
+        {"url": web.url("/short"), "raw": True}, discord=discord, rules=Rules(999)
+    ).run()
+
+    assert any("attachments" in path for _, path in web.requests)
+    assert asked == []
+
+
+UNSEEN = ["\u200b", "\u00ad", "\u2060", "\ufeff", "%E2%80%8B", "%C2%AD", "\t", "\n"]
+
+
+@pytest.mark.parametrize("raw", [True, False])
+@pytest.mark.parametrize("unseen", UNSEEN)
+async def test_an_invisible_character_does_not_get_past_the_block(web, unseen, raw):
+    url = f"https://r.jina.ai/https://cdn.discord{unseen}app.com/atta{unseen}chments/1"
+
+    assert await web_fetch.fetch_via_jina(url) is None
+    wake = await Wake({"url": url, "raw": raw}, rules=Rules(KAI)).run()
+
+    (answer,) = wake.returns()
+    # A link with a tab or newline doesn't parse, so it is refused as that.
+    assert answer.content["error"] in ("attachment_unavailable", "unsupported_url")
+    assert web.connected == []
+
+
+@pytest.mark.parametrize("raw", [True, False])
+async def test_an_over_long_link_is_refused(web, raw):
+    url = web.url("/page?q=" + "%" + "25" * 32_000)
+
+    assert web_fetch.mentions_attachment(url)
+    assert await web_fetch.fetch_via_jina(url) is None
+    wake = await Wake({"url": url, "raw": raw}).run()
+
+    (answer,) = wake.returns()
+    assert answer.content["error"] == "link_too_long"
+    assert web.connected == []
+
+
 ODD_PROXIES = [
     f"https://r.jina.ai/?url=https://{FILE}",
     f"https://r.jina.ai/?url=https%3A%2F%2F{FILE}",
@@ -776,6 +854,9 @@ async def test_the_page_reader_is_never_sent_an_attachment_link(web, url):
         f"{HTTP_FILES}/my file.png?ex=f&is=1&hm=abc123",
         f"{HTTP_FILES}/kai's (final) <v2>.png?hm=abc123",
         f"{HTTP_FILES}/a b c.txt?ex=f&hm=abc123&",
+        f'{HTTP_FILES}/the "final" one.png?ex=f&hm=abc123',
+        f'{HTTP_FILES}/a"b.png?hm=abc123',
+        f'{HTTP_FILES}/a\\"b.png?hm=abc123',
     ],
 )
 def test_a_signature_after_a_filename_with_spaces_is_stripped(written):
@@ -795,3 +876,14 @@ def test_a_signature_after_a_filename_with_spaces_is_stripped(written):
 )
 def test_the_prose_after_a_link_is_left_alone(text):
     assert web_fetch.strip_link_signatures(text) == text
+
+
+@pytest.mark.parametrize("name", ["a.png", "my file.png", 'the "final" one.png'])
+def test_stripping_a_quoted_link_keeps_encoded_json_whole(name):
+    link = f"{HTTP_FILES}/{name}"
+    written = json.dumps({"text": f'see "{link}?ex=f&hm=abc123"'})
+
+    for encoded in (written, written.replace("&", "\\u0026")):
+        stripped = web_fetch.strip_link_signatures(encoded)
+
+        assert json.loads(stripped) == {"text": f'see "{link}"'}

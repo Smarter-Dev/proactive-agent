@@ -226,6 +226,12 @@ async def web_search(ctx, query: str) -> list[dict[str, str]]:
 
 async def web_read(ctx, url: str, instruction: str = "", raw: bool = False):
     """Read a URL — web page, PDF, YouTube, image/audio, or a message <attachment> — and get a summary guided by `instruction`; say what to look for. `raw=true` gives you the thing itself instead: an image (jpeg, png, gif, webp) as the picture, or a text file, page or PDF as its whole text (an error if over 40,000 characters; audio and video can't be raw). Use raw only when a summary can't carry the full meaning, such as looking at an image with no purpose but to see it; otherwise leave it false."""
+    if len(url) > web_fetch.MAX_LINK_CHARS:
+        return {
+            "url": "",
+            "error": "link_too_long",
+            "detail": "That link is too long to open.",
+        }
     gate = _AttachmentGate(ctx.deps)
     try:
         attachment = discord_attachment(url)

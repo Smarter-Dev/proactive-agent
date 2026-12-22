@@ -23,32 +23,42 @@ logger = logging.getLogger(__name__)
 # A Discord attachment link's query is a signature that opens the file.
 _SIGNED_QUERY = re.compile(r"(discordapp\.(?:com|net)/[^?\s\"]*)\?[^\s\"]*")
 
+# A backslash in a query escapes something like ``\u0026``; one before a quote
+# belongs to the text around the link.
+_QUERY_CHAR = r"""(?:[A-Za-z0-9_=&%.-]|\\(?!\\*["']))"""
 
 _ATTACHMENT_SIGNATURE = re.compile(
     r"((?:cdn|media)\.discordapp\.(?:com|net)\.?(?::\d+)?/+"
-    r"(?:ephemeral-)?attachments/[^?\s\"'<>]*)\?[A-Za-z0-9_=&%.\\-]*",
+    r"(?:ephemeral-)?attachments/[^?\s\"'<>]*)\?" + _QUERY_CHAR + "*",
     re.IGNORECASE,
 )
 # The same link typed with spaces or quotes in its filename. The path may run
 # on into prose here, so only a query holding the signature itself counts.
 _SPACED_ATTACHMENT_SIGNATURE = re.compile(
     r"((?:cdn|media)\.discordapp\.(?:com|net)\.?(?::\d+)?/+"
-    r"(?:ephemeral-)?attachments/(?:(?!://)[^?\n\"]){0,300}?)"
-    r"\?[A-Za-z0-9_=&%.\\-]*?\bhm=[A-Za-z0-9_=&%.\\-]*",
+    r"(?:ephemeral-)?attachments/(?:(?!://)[^?\n]){0,300}?)"
+    r"\?" + _QUERY_CHAR + r"*?(?:\b|(?<=\\u0026))hm=" + _QUERY_CHAR + "*",
     re.IGNORECASE,
 )
 _ATTACHMENT_MENTION = re.compile(
     r"(?:cdn|media)\.discordapp\.(?:com|net).*attachments", re.DOTALL
 )
+# Characters a URL parser may drop, so they can't separate the parts of a link.
+_IGNORED_IN_LINKS = re.compile(r"[^!-~]")
+# Decoding a link takes time that grows with the square of its length.
+MAX_LINK_CHARS = 8192
 
 
 def mentions_attachment(url: str) -> bool:
     """Whether a Discord attachment link is anywhere in this one, however it
-    is nested or encoded."""
+    is nested or encoded. A link too long to check counts as one."""
+    if len(url) > MAX_LINK_CHARS:
+        return True
     # Each decoding that changes the text shortens it, so this ends.
     while (decoded := unquote(url)) != url:
         url = decoded
     url = unicodedata.normalize("NFKC", url).replace("\u3002", ".").lower()
+    url = _IGNORED_IN_LINKS.sub("", url)
     return _ATTACHMENT_MENTION.search(url.replace("\\", "/")) is not None
 
 
@@ -257,6 +267,7 @@ def strip_html(html: str) -> str:
 
 __all__ = [
     "MAX_DOWNLOAD_BYTES",
+    "MAX_LINK_CHARS",
     "USER_AGENT",
     "_HTML_TAG_RE",
     "_SCRIPT_STYLE_RE",
