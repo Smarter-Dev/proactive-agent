@@ -102,11 +102,16 @@ class ProactiveDeps(AgentDeps):
         None
     )
     author_handler: Callable[..., Awaitable[str]] | None = None
+    # Whether tools post their status lines: only when a message started the
+    # wake, so background work shows just what the agent posts (#592).
+    show_status: bool = True
     # Anything with is_blocked(user_id); None blocks nobody (tests/evals).
     blocked_users: Any = None
 
 
 async def _post_status(ctx, text: str) -> None:
+    if not ctx.deps.show_status:
+        return
     try:
         await ctx.deps.discord.send_message(
             ctx.deps.channel_id, f"> -# {text}"[:2000], suppress_embeds=True
@@ -300,7 +305,7 @@ async def report_behavior(ctx, classification: str) -> dict[str, str]:
 
 
 async def run_code(ctx, reason: str, code: str) -> str:
-    """Run Python in a restricted sandbox (small stdlib subset; no packages, filesystem, or network). Use for any real computation — arithmetic, dates, regex, parsing — instead of head-math. `reason` is a short status line shown in-channel."""
+    """Run Python in a restricted sandbox (small stdlib subset; no packages, filesystem, or network). Use for any real computation — arithmetic, dates, regex, parsing — instead of head-math. `reason` is a short status line, shown in-channel only when a message started this wake."""
     await _post_status(ctx, reason)
     collector = monty.CollectStreams()
     try:

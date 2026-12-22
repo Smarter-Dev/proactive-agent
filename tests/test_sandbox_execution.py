@@ -14,7 +14,9 @@ from proactive_agent.parity import run_code
 
 def _ctx():
     discord = SimpleNamespace(send_message=AsyncMock())
-    return SimpleNamespace(deps=SimpleNamespace(discord=discord, channel_id="1"))
+    return SimpleNamespace(
+        deps=SimpleNamespace(discord=discord, channel_id="1", show_status=True)
+    )
 
 
 async def test_run_code_returns_stdout_and_value():

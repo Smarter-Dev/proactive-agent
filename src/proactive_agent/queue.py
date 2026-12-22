@@ -200,6 +200,13 @@ class WakeBatch:
         return (*self.pending, *(item.envelope for item in self.waking))
 
     @property
+    def started_by_message(self) -> bool:
+        """Whether a member's message started this wake. A scheduled wake, or
+        a channel being switched on, has none behind it. Pending notifications
+        only ride along, so they do not count."""
+        return any(item.envelope.message_ids for item in self.waking)
+
+    @property
     def passive(self) -> bool:
         return bool(self.waking) and all(item.envelope.passive for item in self.waking)
 

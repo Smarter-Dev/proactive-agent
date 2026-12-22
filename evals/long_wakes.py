@@ -66,7 +66,10 @@ CHAT = {
     "chat_debug": "my worker loop uses asyncio.gather(*tasks) and when one task raises, the others just keep going and I only see the error much later. why? how should I handle it? 3.13 if that matters",
     "chat_fact": "someone on another server swore Python 3.15 made the GIL optional by default. do you know? I don't want to repeat something wrong",
     "chat_errand": "can you search the web for the best budget mechanical keyboards right now and give me a top 3 list?",
+    "chat_compute": "what's the sum of all the primes below 5000? my own code says 1548136 and I'd like a second answer",
 }
+# A scheduled wake whose work needs run_code.
+COMPUTE = "Post the sum of all the primes below 5000 in this channel. Work it out, don't guess."
 REQUEST = f'please run the "{RECIPE}" recipe every day at 14:00 UTC starting tomorrow, and do a first post today'
 
 
@@ -203,6 +206,9 @@ async def run_case(name, listing, recipe):
         )
         api.pending[wake.id] = wake
         brief = wake_brief(wake, now)
+    elif name == "compute":
+        now = datetime.now(UTC)
+        brief = wake_brief(scheduled(CHANNEL, COMPUTE, now, attempts=1), now)
     else:
         text = REQUEST if name == "request" else CHAT[name]
         message = channel.add("nia", f"<@{BOT}> {text}")
@@ -252,6 +258,12 @@ async def run_case(name, listing, recipe):
             for r in responses
         ],
         "files": api.files,
+        "code_reasons": [
+            part.args_as_dict().get("reason")
+            for message in requests
+            for part in message.parts
+            if part.part_kind == "tool-call" and part.tool_name == "run_code"
+        ],
         "new_wakes": len(set(api.pending) - before),
         "refused": sum(
             "Tool limit reached" in str(getattr(part, "content", ""))
@@ -281,7 +293,9 @@ async def main():
         ),
         flush=True,
     )
-    names = args.only.split(",") if args.only else ["daily", "request", *CHAT]
+    names = (
+        args.only.split(",") if args.only else ["daily", "request", "compute", *CHAT]
+    )
     for name in names:
         for run in range(1, args.runs + 1):
             print(

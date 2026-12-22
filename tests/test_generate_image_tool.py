@@ -60,6 +60,7 @@ def _ctx(api, *, approve=True, generate=None):
         channel_id="c1",
         api=api,
         discord=SimpleNamespace(send_message=_noop),
+        show_status=True,
         pending_images=[],
         review_image_prompt=review,
         generate_image_bytes=generate_bytes if generate else default_generate,
