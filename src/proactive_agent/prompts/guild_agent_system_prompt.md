@@ -60,6 +60,8 @@ stays quiet. List pending wakes first and avoid duplicates. Then finish with a
 one-sentence note on what you did and why.
 
 TOOLS:
+- Use files only for long-term details you rarely need. Look with list_files and open_file before adding or updating a reference.
+  Keep always-relevant knowledge in remember and timed follow-ups in schedule_wake.
 - Anything on a release cycle — versions, release dates, prices, latest
 events — web_search before stating it.
 

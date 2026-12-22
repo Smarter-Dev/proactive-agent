@@ -74,6 +74,38 @@ class ApplicationAPI:
         )
         return None if response is None else response.json()
 
+    async def file_operation(
+        self, guild_id: str, operation: str, payload: dict
+    ) -> dict:
+        """Keep all file data in the body. Only known error messages reach the model."""
+        path = f"/proactive-files/v1/guilds/{guild_id}/{operation}"
+        response = await self._client.post(path, json=payload)
+        if response.status_code == 200:
+            result = response.json()
+            if isinstance(result, dict):
+                return result
+        elif response.status_code in (400, 403, 404, 409, 422):
+            detail = response.json().get("detail")
+            if isinstance(detail, str) and detail in {
+                "No such file.",
+                "That path isn't available.",
+                "Use relative paths without empty, . or .. segments or control characters.",
+                "Paths are limited to 200 characters.",
+                "File contents are limited to 20,000 characters.",
+                "File contents cannot contain NUL.",
+                "At most 200 files per guild.",
+                "Cannot save this text.",
+                "old_text must be nonempty.",
+                "No match for old_text.",
+                "Multiple matches. Specify more text or set replace_all.",
+            }:
+                return {"error": detail}
+            if response.status_code == 422:
+                return {
+                    "error": "Invalid request. Use start_line >= 1 and limit between 1 and 200."
+                }
+        raise ApplicationAPIError(response.status_code, "Files unavailable.")
+
     async def schedule_wake(self, guild_id: str, payload: dict) -> ScheduledWake:
         response = await self._request(
             "POST", f"{WAKES}/guilds/{guild_id}", json=payload
