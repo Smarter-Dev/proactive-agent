@@ -9,7 +9,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 from PIL import Image
@@ -40,6 +40,10 @@ _PDF_COUNT_LIMIT = 5 * RAW_TEXT_LIMIT
 
 _ATTACHMENT_HOSTS = {"cdn.discordapp.com", "media.discordapp.net"}
 _ATTACHMENT_FOLDERS = {"attachments", "ephemeral-attachments"}
+# Links that carry another link in their path: Discord's image proxy and the
+# page reader.
+_PROXY_HOST = re.compile(r"images-ext-[0-9]+\.discordapp\.net")
+_READER_HOST = "r.jina.ai"
 _SNOWFLAKE = re.compile(r"[0-9]{1,22}")
 _IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
 _DECODING = threading.Lock()
@@ -71,6 +75,49 @@ _AUDIO_VIDEO_EXTENSIONS = frozenset(
 )
 
 
+def _wrapped(url: str) -> str | None:
+    """The link a proxy or page reader link carries; None for other links."""
+    try:
+        parsed = httpx.URL(url)
+    except (httpx.InvalidURL, TypeError, ValueError):
+        return None
+    host = parsed.host.lower().rstrip(".")
+    path = parsed.raw_path.decode()
+    if host == _READER_HOST:
+        inner = path.lstrip("/")
+        if inner.lower().startswith(("http%3a", "https%3a")):
+            inner = unquote(inner)
+        scheme = re.match(r"(https?):/*", inner, re.IGNORECASE)
+        if scheme is None:
+            return f"https://{inner}"
+        return f"{scheme[1]}://{inner[scheme.end() :]}"
+    if not _PROXY_HOST.fullmatch(host):
+        return None
+    # /external/<digest>/[<encoded query>/]<scheme>/<host>/<path>
+    parts = path.split("?", 1)[0].split("/")
+    if len(parts) < 6 or parts[1] != "external":
+        return None
+    query, rest = "", parts[3:]
+    if rest[0].lower().startswith("%3f"):
+        query, rest = unquote(rest[0]), rest[1:]
+    if rest[0] not in ("http", "https"):
+        return None
+    return f"{rest[0]}://{'/'.join(rest[1:])}{query}"
+
+
+def _unwrapped(url: str) -> str:
+    """The Discord attachment link inside a proxy or page reader link, so the
+    file is judged, and read, as itself; any other link as it is."""
+    inner = url
+    # Each step is shorter than the last, or close to it; a few are plenty.
+    for _ in range(4):
+        step = _wrapped(inner)
+        if step is None:
+            break
+        inner = step
+    return inner if inner != url and _attachment_path(inner) else url
+
+
 def _attachment_path(url: str) -> tuple[str, list[str]] | None:
     """``(host, path segments)`` of a link into Discord's attachment folders,
     however it is spelled: the host as httpx would connect to it, the path
@@ -97,7 +144,7 @@ def discord_attachment(url: str) -> tuple[str, str] | None:
     """``(channel_id, attachment_id)`` of a Discord attachment link; None for
     other links. An attachment link of a shape nobody can attribute is refused.
     """
-    found = _attachment_path(url)
+    found = _attachment_path(_unwrapped(url))
     if found is None:
         return None
     _, segments = found
@@ -115,6 +162,7 @@ def discord_attachment(url: str) -> tuple[str, str] | None:
 
 def canonical_attachment_url(url: str) -> str:
     """An attachment link in its one spelling, signature kept."""
+    url = _unwrapped(url)
     host, segments = _attachment_path(url)
     query = httpx.URL(url).query.decode()
     canonical = str(

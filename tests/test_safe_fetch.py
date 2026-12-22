@@ -46,6 +46,7 @@ class Web:
         self.paths: dict[str, tuple[int, dict, bytes]] = {}
         self.requests: list[tuple[str, str]] = []
         self.connected: list[str] = []
+        self.heads: list[list[str]] = []
         self.sent = 0
         self.port = 0
 
@@ -65,6 +66,7 @@ class Web:
         path = head[0].split(" ")[1]
         host = next(line[6:] for line in head if line.lower().startswith("host: "))
         self.requests.append((host, path))
+        self.heads.append(head)
         status, headers, body = self.paths.get(path.split("?")[0], (404, {}, b""))
         lines = [f"HTTP/1.1 {status} x", "connection: close"]
         lines += [f"{name}: {value}" for name, value in headers.items()]
@@ -123,6 +125,7 @@ async def web(monkeypatch):
         "::",
         "fe80::1%eth0",
         "fd00::1",
+        "fec0::1",
         "::ffff:10.0.0.1",
         "::10.0.0.1",
         "64:ff9b::a00:1",
@@ -205,6 +208,21 @@ async def test_redirects_are_followed_and_counted(web):
     assert refused.value.code == "too_many_redirects"
 
 
+async def test_a_key_is_not_resent_to_another_host(web):
+    web.redirect("/a", "/b")
+    web.redirect("/b", web.url("/c", host="elsewhere.test"))
+    web.redirect("/c", web.url("/d"))
+    web.serve("/d", b"there")
+
+    await safe_fetch.fetch(
+        web.url("/a"), max_bytes=100, headers={"Authorization": "Bearer k"}
+    )
+
+    keyed = [any("Bearer k" in line for line in head) for head in web.heads]
+    # Once dropped it stays dropped, even back on the first host.
+    assert keyed == [True, True, False, False]
+
+
 # -- Attachments behind other links -----------------------------------------
 
 
@@ -222,6 +240,45 @@ async def test_redirects_are_followed_and_counted(web):
 def test_one_file_however_the_link_is_spelled(spelled):
     assert web_read_sources.discord_attachment(spelled) == (CHANNEL, ATTACHMENT)
     assert web_read_sources.canonical_attachment_url(spelled) == UNSIGNED
+
+
+FILE = f"cdn.discordapp.com/attachments/{CHANNEL}/{ATTACHMENT}/cat.png"
+WRAPPED = [
+    f"https://images-ext-1.discordapp.net/external/AbC-_1/https/{FILE}",
+    f"https://images-ext-2.discordapp.net/external/AbC/%3Fex%3Df%26hm%3Da/https/{FILE}",
+    f"https://r.jina.ai/https://{FILE}?ex=ffffffff&hm=abc123",
+    f"https://r.jina.ai/https:/{FILE}",
+    f"https://r.jina.ai/{FILE}",
+    "https://r.jina.ai/https%3A%2F%2F" + FILE.replace("/", "%2F"),
+    f"https://r.jina.ai/https://images-ext-1.discordapp.net/external/a/https/{FILE}",
+]
+
+
+@pytest.mark.parametrize("raw", [True, False])
+@pytest.mark.parametrize("url", WRAPPED)
+async def test_a_blocked_members_file_behind_a_proxy_link_is_not_fetched(web, url, raw):
+    assert web_read_sources.discord_attachment(url) == (CHANNEL, ATTACHMENT)
+    assert web_read_sources.canonical_attachment_url(url).split("?")[0] == (
+        f"https://{FILE}"
+    )
+
+    wake = await Wake({"url": url, "raw": raw}, rules=Rules(KAI)).run()
+
+    (answer,) = wake.returns()
+    assert answer.content["error"] == "attachment_unavailable"
+    assert web.requests == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://r.jina.ai/https://example.com/a.png",
+        "https://images-ext-1.discordapp.net/external/AbC/https/example.com/a.png",
+        "https://images-ext-1.discordapp.net/external/AbC",
+    ],
+)
+def test_a_proxy_link_to_something_else_is_left_alone(url):
+    assert web_read_sources.discord_attachment(url) is None
 
 
 @pytest.mark.parametrize("raw", [True, False])
@@ -325,6 +382,44 @@ async def test_an_unsigned_brief_keeps_its_ledger(web):
     scrubbed = json.dumps(scrub_history(stored, Rules(KAI)))
     assert "cat.png" not in scrubbed
     assert BLOCKED_LINE in scrubbed
+
+
+class MentionsOnly(Rules):
+    """One member who shares only the messages addressed to the bot."""
+
+    def __init__(self, user):
+        super().__init__()
+        self.has_restrictions = True
+        self.restricted_user_ids = frozenset({user})
+        self.user = user
+
+    def hides_message(self, user_id, message_id, *, addressed):
+        return str(user_id) == self.user and not addressed
+
+
+@pytest.mark.parametrize(
+    "rules", [MentionsOnly(KAI), Rules("999999999999999999")], ids=["own", "other"]
+)
+async def test_an_unsigned_brief_keeps_what_is_allowed(web, rules):
+    header = "[#general] [12:00 UTC, {}] "
+    mention = header.format("mention") + f"kai (username kai, id {KAI}): "
+    summary = header.format("watcher") + "people are sharing cats"
+    brief = LedgeredText.from_parts(
+        [
+            (
+                f"{mention}[attachment: cat.png, url={SIGNED}]",
+                (MessageFacts("1", KAI, True),),
+            ),
+            (summary, (MessageFacts("2", "888888888888888888", False),)),
+        ]
+    )
+    wake = Wake()
+
+    await wake.runner.wake(brief, wake.deps)
+
+    scrubbed = json.dumps(scrub_history(wake.dumped(), rules))
+    assert "cat.png" in scrubbed
+    assert "people are sharing cats" in scrubbed
 
 
 def test_signatures_are_stripped_from_transcript_lines():

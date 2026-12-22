@@ -29,6 +29,8 @@ _NAT64 = (
     ipaddress.ip_network("64:ff9b::/96"),
     ipaddress.ip_network("64:ff9b:1::/48"),
 )
+# Deprecated site-local addresses, which ipaddress still calls global.
+_SITE_LOCAL = ipaddress.ip_network("fec0::/10")
 
 # Sees each URL before it is requested; returns the one to request, or raises
 # FetchRefused.
@@ -59,7 +61,9 @@ def is_public_address(address: str) -> bool:
     if ip.version == 6:
         if ip.ipv4_mapped is not None:
             ip = ip.ipv4_mapped
-        elif ip.sixtofour or ip.teredo or any(ip in net for net in _NAT64):
+        elif ip.sixtofour or ip.teredo or ip in _SITE_LOCAL:
+            return False
+        elif any(ip in net for net in _NAT64):
             return False
     return ip.is_global and not ip.is_multicast and not ip.is_reserved
 
@@ -193,11 +197,19 @@ async def fetch(
     Raises FetchRefused, or httpx's (or a timeout) error when the fetch fails.
     """
     sent = {**(headers or {}), "Accept-Encoding": "gzip, deflate"}
+    origin = None
     async with asyncio.timeout(FETCH_SECONDS):
         for _ in range(MAX_REDIRECTS + 1):
             url = _checked_url(url)
             if gate is not None:
                 url = _checked_url(await gate(url))
+            parsed = httpx.URL(url)
+            here = (parsed.scheme, parsed.host, parsed.port)
+            origin = origin or here
+            if here != origin:
+                # A key is for the service it was sent to, not wherever that
+                # service redirects.
+                sent = {k: v for k, v in sent.items() if k.lower() != "authorization"}
             # A client per hop: no cookie or connection carries over.
             async with httpx.AsyncClient(
                 transport=_PublicOnlyTransport(), timeout=30.0
