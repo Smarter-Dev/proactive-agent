@@ -725,6 +725,9 @@ class GuildRuntime:
                 self.blocked_users,
             )
 
+        # Fixed for the wake: messages drained mid-run did not start it.
+        show_status = batch.started_by_message
+
         def deps_factory(**kwargs):
             return ProactiveDeps(
                 guild_id=self.guild_id,
@@ -736,6 +739,7 @@ class GuildRuntime:
                 generate_image_bytes=self.image_capabilities.generate,
                 author_handler=self.author_handler,
                 blocked_users=self.blocked_users,
+                show_status=show_status,
                 request_mode=request_mode,
                 drain_notifications=drain_notifications,
                 open_recipe=open_recipe,
