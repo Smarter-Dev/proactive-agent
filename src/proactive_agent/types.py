@@ -15,6 +15,33 @@ from proactive_agent.message_privacy import MessageFacts
 
 
 @dataclass(frozen=True)
+class ChannelAttachment:
+    """A file attached to a message. Discord's links are signed and expire."""
+
+    filename: str
+    url: str
+    content_type: str = ""
+    size: int = 0
+
+    @classmethod
+    def from_record(cls, record: dict) -> ChannelAttachment:
+        return cls(
+            filename=record["filename"],
+            url=record["url"],
+            content_type=record.get("content_type", ""),
+            size=record.get("size", 0),
+        )
+
+    def to_record(self) -> dict:
+        return {
+            "filename": self.filename,
+            "url": self.url,
+            "content_type": self.content_type,
+            "size": self.size,
+        }
+
+
+@dataclass(frozen=True)
 class ChannelMessage:
     """One channel message — replayed fixture line, live event, or an
     injected/sent bot response."""
@@ -42,6 +69,7 @@ class ChannelMessage:
     addressed_to_bot: bool = False
     # When the author last edited it; None for a message never edited.
     edited_at: datetime | None = None
+    attachments: tuple[ChannelAttachment, ...] = ()
 
     @classmethod
     def from_record(cls, record: dict) -> ChannelMessage:
@@ -57,6 +85,10 @@ class ChannelMessage:
             mention_user_ids=tuple(record["mention_user_ids"]),
             mention_everyone=record["mention_everyone"],
             attachment_count=record["attachment_count"],
+            attachments=tuple(
+                ChannelAttachment.from_record(item)
+                for item in record.get("attachments", ())
+            ),
             sticker_count=record["sticker_count"],
             message_type=record["message_type"],
             reaction_counts=dict(record["reaction_counts"]),
@@ -90,6 +122,7 @@ class ChannelMessage:
             "mention_user_ids": list(self.mention_user_ids),
             "mention_everyone": self.mention_everyone,
             "attachment_count": self.attachment_count,
+            "attachments": [item.to_record() for item in self.attachments],
             "sticker_count": self.sticker_count,
             "reaction_counts": dict(self.reaction_counts),
             "message_type": self.message_type,

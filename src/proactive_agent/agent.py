@@ -51,6 +51,7 @@ from proactive_agent.message_privacy import LedgeredText
 from proactive_agent.transcript import ISO_STAMP
 from proactive_agent.types import ProposedReaction, ProposedResponse
 from proactive_agent.usage_meter import UsageMeter, current_meter, metered, request_dict
+from proactive_agent.web_fetch import strip_link_signatures
 
 SUMMARIZE_THRESHOLD = 3000
 
@@ -469,7 +470,8 @@ def build_kimi_agent(
         messages = env.slice_around(around_message_id, radius=radius)
         if not messages:
             return f"No message with id {around_message_id} is visible."
-        transcript = env.render_ledgered(messages)
+        # The skim model cannot open files: names, not links.
+        transcript = env.render_ledgered(messages, attachment_urls=False)
         summary = await ctx.deps.skim_transcript(transcript.text)
         # The summary cannot be split by message: it stands or falls with
         # every message the skim read.
@@ -928,6 +930,82 @@ def without_file_data(messages: list[ModelMessage]) -> list[ModelMessage]:
         else message
         for message in messages
     ]
+
+
+# A tool return's metadata key: the text its content becomes after the wake.
+RAW_READ_KEY = "raw_read"
+
+
+def without_raw_reads(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """Expire what ``web_read`` returned raw: history keeps a short line with
+    the link. A picture stored as base64 would swamp the history's size
+    estimate, and a member's file is not kept. Claude thinking signed over
+    the raw content goes with it."""
+    revised = list(messages)
+    first_edit = None
+    for position, message in enumerate(messages):
+        if not isinstance(message, ModelRequest):
+            continue
+        parts = []
+        for part in message.parts:
+            if (
+                isinstance(part, ToolReturnPart)
+                and isinstance(part.metadata, dict)
+                and RAW_READ_KEY in part.metadata
+            ):
+                metadata = dict(part.metadata)
+                part = replace(
+                    part, content=metadata.pop(RAW_READ_KEY), metadata=metadata or None
+                )
+                first_edit = position if first_edit is None else first_edit
+            parts.append(part)
+        revised[position] = replace(message, parts=parts)
+    if first_edit is None:
+        return messages
+    return strip_claude_thinking(revised, start=first_edit)
+
+
+def _unsigned_value(value):
+    """``value`` with attachment signatures stripped from its strings; the
+    value itself when it held none."""
+    if isinstance(value, str):
+        stripped = strip_link_signatures(value)
+        return value if stripped == value else stripped
+    if isinstance(value, dict):
+        items = {key: _unsigned_value(item) for key, item in value.items()}
+        changed = any(items[key] is not value[key] for key in value)
+        return items if changed else value
+    if isinstance(value, (list, tuple)):
+        items = [_unsigned_value(item) for item in value]
+        changed = any(new is not old for new, old in zip(items, value, strict=True))
+        return type(value)(items) if changed else value
+    return value
+
+
+def without_link_signatures(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """Attachment links as history keeps them: without the signature that
+    opens the file. ``web_read`` refreshes a link through its message. Claude
+    thinking signed over the old text goes with it."""
+    revised = list(messages)
+    first_edit = None
+    for position, message in enumerate(messages):
+        parts = []
+        changed = False
+        for part in message.parts:
+            field_name = "args" if isinstance(part, ToolCallPart) else "content"
+            value = getattr(part, field_name, None)
+            if not isinstance(part, ThinkingPart) and value is not None:
+                unsigned_value = _unsigned_value(value)
+                if unsigned_value is not value:
+                    part = replace(part, **{field_name: unsigned_value})
+                    changed = True
+            parts.append(part)
+        if changed:
+            revised[position] = replace(message, parts=parts)
+            first_edit = position if first_edit is None else first_edit
+    if first_edit is None:
+        return messages
+    return strip_claude_thinking(revised, start=first_edit)
 
 
 def without_stored_instructions(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -1492,11 +1570,16 @@ class KimiAgentRunner:
             for spent in meter.usage_by_model().values():
                 add_usage(usage, spent)
             raise
-        new_messages = without_file_data(
-            without_stored_instructions(result.new_messages())
-        )
+        new_messages = result.new_messages()
         if ledgered_brief is not None:
+            # First: it finds the brief by its exact text, which the edits
+            # below rewrite.
             new_messages = with_brief_ledger(new_messages, ledgered_brief)
+        new_messages = without_link_signatures(
+            without_raw_reads(
+                without_file_data(without_stored_instructions(new_messages))
+            )
+        )
         self.history = [*self.history, *new_messages]
         add_usage(usage, usage_dict(result.usage, result.new_messages()))
         self.last_tool_calls = tool_call_counts(

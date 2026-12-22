@@ -129,11 +129,11 @@ async def test_tightening_to_selective_keeps_the_mention_and_the_no_ping_reply()
     first = await guild.worker()
     everything = await first.wake(*kais_wake(), read_channel=True)
     await first.stop()
-    # The worker's channel read never names a file; the summary of the aside
-    # is how the lease scan reached the model.
+    # The channel read names the aside's file, so the checks below show the
+    # switch takes it out too.
     assert contains(everything, ASIDE_TEXT)
     assert contains(everything, ASIDE_SUMMARY_TEXT)
-    assert not contains(everything, ASIDE_FILE)
+    assert ASIDE_FILE in everything
 
     await guild.set_list(directed_only_user_ids=[KAI])
     second = await guild.worker()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import datetime
 from typing import Any
 from urllib.parse import quote
@@ -17,13 +18,17 @@ from proactive_agent.message_privacy import (
     message_hidden,
 )
 from proactive_agent.optout_gate import scrub_blocked_ids
-from proactive_agent.types import BlockedMessage, ChannelMessage
+from proactive_agent.types import BlockedMessage, ChannelAttachment, ChannelMessage
 
 DISCORD_API_BASE = "https://discord.com/api/v10"
 # Discord's limit on an audit-log reason.
 AUDIT_LOG_REASON_MAX = 512
 # A message lookup that proves the message is gone or out of reach.
 MESSAGE_UNAVAILABLE_STATUSES = frozenset({403, 404})
+
+
+# Characters that could break out of an ``[attachment: ...]`` marker.
+_UNSAFE_FILENAME = re.compile(r"[\x00-\x1f\x7f\u2028\u2029\[\]]")
 
 
 class DiscordRESTError(Exception):
@@ -136,11 +141,14 @@ class DiscordREST:
         guild_id: str,
         limit: int = 60,
         before_id: str | None = None,
+        around_id: str | None = None,
     ) -> list[ChannelMessage | BlockedMessage]:
         remaining = max(1, min(limit, 100))
         params: dict[str, Any] = {"limit": remaining}
         if before_id:
             params["before"] = before_id
+        if around_id:
+            params["around"] = around_id
         records = (
             await self._request(
                 "GET", f"/channels/{channel_id}/messages", params=params
@@ -293,6 +301,21 @@ class DiscordREST:
         """
         return scrub_blocked_ids(content, self._blocked_users)
 
+    def _attachment(self, record: dict[str, Any]) -> ChannelAttachment:
+        url = str(record.get("url") or "")
+        # A file's name is its uploader's text, and the link repeats it.
+        filename = self._without_blocked_ids(
+            _UNSAFE_FILENAME.sub("_", str(record.get("filename") or "file"))
+        )
+        if self._without_blocked_ids(url.rsplit("/", 1)[-1]) != url.rsplit("/", 1)[-1]:
+            url = ""
+        return ChannelAttachment(
+            filename=filename,
+            url=url,
+            content_type=str(record.get("content_type") or "").split(";")[0],
+            size=int(record.get("size") or 0),
+        )
+
     def _message(
         self,
         record: dict[str, Any],
@@ -346,6 +369,9 @@ class DiscordREST:
             ),
             mention_everyone=bool(record.get("mention_everyone", False)),
             attachment_count=len(record.get("attachments", ())),
+            attachments=tuple(
+                self._attachment(item) for item in record.get("attachments", ())
+            ),
             sticker_count=len(record.get("sticker_items", ())),
             message_type=int(record.get("type", 0)),
             reaction_counts=reaction_counts,

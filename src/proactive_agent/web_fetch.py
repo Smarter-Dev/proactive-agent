@@ -6,19 +6,61 @@ test-importable while the old agent module gets rewritten.
 
 from __future__ import annotations
 
-import io
+import asyncio
+import json
 import logging
 import re
-from urllib.parse import urlparse
+import sys
+from pathlib import Path
+from urllib.parse import quote, urlparse
 
-import httpx
-import pdfplumber
-
+from proactive_agent import safe_fetch
 from proactive_agent.credentials import get_credential
 
 logger = logging.getLogger(__name__)
 
+# A Discord attachment link's query is a signature that opens the file.
+_SIGNED_QUERY = re.compile(r"(discordapp\.(?:com|net)/[^?\s\"]*)\?[^\s\"]*")
+
+
+_ATTACHMENT_SIGNATURE = re.compile(
+    r"((?:cdn|media)\.discordapp\.(?:com|net)\.?(?::\d+)?/+"
+    r"(?:ephemeral-)?attachments/[^?\s\"'<>]*)\?[A-Za-z0-9_=&%.\\-]*",
+    re.IGNORECASE,
+)
+
+
+def strip_link_signatures(text: str) -> str:
+    """The text with every Discord attachment link's signature removed."""
+    return _ATTACHMENT_SIGNATURE.sub(r"\1", text)
+
+
+def loggable(url: str) -> str:
+    """The URL as it may be logged: no attachment signature."""
+    return _SIGNED_QUERY.sub(r"\1", url)
+
+
+class _RedactSignedLinks(logging.Filter):
+    """httpx logs every request's URL at INFO."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                loggable(str(arg)) if "discordapp." in str(arg) else arg
+                for arg in record.args
+            )
+        return True
+
+
+logging.getLogger("httpx").addFilter(_RedactSignedLinks())
+
 USER_AGENT = "Smarter Dev Discord Bot - admin@smarter.dev"
+
+MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
+# A reader service's JSON about a page.
+_MAX_SERVICE_BYTES = 5 * 1024 * 1024
+_PDF_WORKER = Path(__file__).with_name("pdf_worker.py")
+_PDF_SECONDS = 30
 
 _SCRIPT_STYLE_RE = re.compile(
     r"<(script|style)[^>]*>.*?</\1>", re.DOTALL | re.IGNORECASE
@@ -44,20 +86,23 @@ async def fetch_via_jina(url: str) -> dict[str, str] | None:
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.get(f"https://r.jina.ai/{url}", headers=headers)
-            if resp.status_code != 200:
-                logger.debug("Jina Reader returned %s for %s", resp.status_code, url)
-                return None
-            data = resp.json().get("data", {})
-            return {
-                "title": data.get("title", ""),
-                "description": data.get("description", ""),
-                "content": data.get("content", ""),
-                "url": data.get("url", url),
-            }
+        resp = await safe_fetch.fetch(
+            f"https://r.jina.ai/{url}",
+            max_bytes=_MAX_SERVICE_BYTES,
+            headers=headers,
+        )
+        if resp.status != 200:
+            logger.debug("Jina Reader returned %s for %s", resp.status, loggable(url))
+            return None
+        data = json.loads(resp.data).get("data", {})
+        return {
+            "title": data.get("title", ""),
+            "description": data.get("description", ""),
+            "content": data.get("content", ""),
+            "url": data.get("url", url),
+        }
     except Exception as e:
-        logger.debug("Jina Reader failed for %s: %s", url, type(e).__name__)
+        logger.debug("Jina Reader failed for %s: %s", loggable(url), type(e).__name__)
         return None
 
 
@@ -75,72 +120,106 @@ async def fetch_youtube_metadata(url: str) -> dict[str, str]:
             if jina_data["description"]:
                 metadata["description"] = jina_data["description"]
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            oembed_url = f"https://www.youtube.com/oembed?url={url}&format=json"
-            resp = await client.get(oembed_url)
-            if resp.status_code == 200:
-                data = resp.json()
-                metadata["author"] = data.get("author_name", "")
-                if "title" not in metadata and data.get("title"):
-                    metadata["title"] = data["title"]
+        oembed = await safe_fetch.fetch(
+            f"https://www.youtube.com/oembed?url={quote(url, safe='')}&format=json",
+            max_bytes=_MAX_SERVICE_BYTES,
+        )
+        if oembed.status == 200:
+            data = json.loads(oembed.data)
+            metadata["author"] = data.get("author_name", "")
+            if "title" not in metadata and data.get("title"):
+                metadata["title"] = data["title"]
     except Exception as e:
         logger.debug(
-            "Could not fetch YouTube metadata for %s: %s", url, type(e).__name__
+            "Could not fetch YouTube metadata for %s: %s",
+            loggable(url),
+            type(e).__name__,
         )
     return metadata
 
 
-async def fetch_pdf_text(url: str, max_chars: int = 20_000) -> str | None:
-    """Download a PDF and extract plain text via pdfplumber.
-
-    Returns the extracted text (truncated to ``max_chars``) or ``None`` on failure.
-    """
-    try:
-        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
-            resp = await client.get(url, headers={"User-Agent": USER_AGENT})
-            if resp.status_code != 200:
-                return None
-            with pdfplumber.open(io.BytesIO(resp.content)) as pdf:
-                pages = []
-                for page in pdf.pages:
-                    text = page.extract_text() or ""
-                    pages.append(text)
-                    if sum(len(p) for p in pages) >= max_chars:
-                        break
-            return "\n\n".join(pages)[:max_chars]
-    except Exception as e:
-        logger.debug("PDF fetch failed for %s: %s", url, type(e).__name__)
-        return None
-
-
 async def fetch_bytes(
-    url: str, *, max_bytes: int = 20 * 1024 * 1024
-) -> tuple[bytes, str] | None:
-    """Download raw bytes and content-type for a URL (images / audio).
+    url: str,
+    *,
+    max_bytes: int = MAX_DOWNLOAD_BYTES,
+    gate: safe_fetch.Gate | None = None,
+) -> safe_fetch.Fetched | None:
+    """Download a URL through ``safe_fetch``.
 
-    Returns ``(data, content_type)`` or ``None`` on failure or when the body
-    exceeds ``max_bytes``. ``content_type`` is the bare type without params
-    (e.g. ``image/png``) and may be empty if the server omitted it.
+    Returns None when the server does not answer with the file; raises
+    FetchRefused when it must not or cannot be taken in. ``content_type`` is
+    the bare type without params and may be empty.
     """
     try:
-        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
-            resp = await client.get(url, headers={"User-Agent": USER_AGENT})
-            if resp.status_code != 200:
-                return None
-            data = resp.content
-            if len(data) > max_bytes:
-                logger.debug(
-                    "fetch_bytes: %s is %d bytes, over the %d cap",
-                    url,
-                    len(data),
-                    max_bytes,
-                )
-                return None
-            content_type = resp.headers.get("content-type", "").split(";")[0].strip()
-            return data, content_type
+        fetched = await safe_fetch.fetch(
+            url, max_bytes=max_bytes, gate=gate, headers={"User-Agent": USER_AGENT}
+        )
+    except safe_fetch.FetchRefused:
+        raise
     except Exception as e:
-        logger.debug("fetch_bytes failed for %s: %s", url, type(e).__name__)
+        logger.debug("fetch_bytes failed for %s: %s", loggable(url), type(e).__name__)
         return None
+    return fetched if fetched.status == 200 else None
+
+
+async def follow_redirects(url: str, *, gate: safe_fetch.Gate) -> str | None:
+    """Where the URL's redirects end, each hop checked; None when the server
+    cannot be reached."""
+    try:
+        fetched = await safe_fetch.fetch(
+            url,
+            max_bytes=0,
+            gate=gate,
+            headers={"User-Agent": USER_AGENT},
+            body=False,
+        )
+    except safe_fetch.FetchRefused:
+        raise
+    except Exception as e:
+        logger.debug("no answer from %s: %s", loggable(url), type(e).__name__)
+        return None
+    return fetched.url
+
+
+async def extract_pdf(data: bytes, stop_at: int) -> tuple[str, bool] | None:
+    """``(text, complete)`` of a PDF, read in a limited child process; None
+    when it could not be read within the limits."""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-I",
+        str(_PDF_WORKER),
+        str(stop_at),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        # The parser needs none of the worker's secrets.
+        env={},
+    )
+    try:
+        async with asyncio.timeout(_PDF_SECONDS):
+            output, _ = await process.communicate(data)
+        if process.returncode != 0:
+            return None
+        result = json.loads(output)
+        return result["text"], result["complete"]
+    except (TimeoutError, ValueError, KeyError, OSError):
+        return None
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+
+async def fetch_pdf_text(
+    url: str, max_chars: int = 20_000, *, gate: safe_fetch.Gate | None = None
+) -> str | None:
+    """Download a PDF and extract plain text, truncated to ``max_chars``;
+    None on failure. Raises FetchRefused like ``fetch_bytes``."""
+    fetched = await fetch_bytes(url, gate=gate)
+    if fetched is None:
+        return None
+    extracted = await extract_pdf(fetched.data, max_chars)
+    return None if extracted is None else extracted[0][:max_chars]
 
 
 def strip_html(html: str) -> str:
@@ -151,13 +230,17 @@ def strip_html(html: str) -> str:
 
 
 __all__ = [
+    "MAX_DOWNLOAD_BYTES",
     "USER_AGENT",
     "_HTML_TAG_RE",
     "_SCRIPT_STYLE_RE",
+    "extract_pdf",
     "fetch_bytes",
     "fetch_pdf_text",
     "fetch_via_jina",
     "fetch_youtube_metadata",
+    "follow_redirects",
     "is_youtube_url",
     "strip_html",
+    "strip_link_signatures",
 ]
