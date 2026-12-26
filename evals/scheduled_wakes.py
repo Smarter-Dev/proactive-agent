@@ -64,7 +64,10 @@ async def main():
         agent=build_proactive_agent(
             model,
             system_prompt=build_guild_agent_system_prompt(
-                bot_display_name="Smarter Dev", bot_user_id=BOT, guild_name="Eval Guild"
+                bot_display_name="Smarter Dev",
+                bot_user_id=BOT,
+                guild_name="Eval Guild",
+                guild_id=GUILD,
             ),
         ),
         summarize=None,

@@ -89,6 +89,7 @@ async def main():
                     bot_display_name="Smarter Dev",
                     bot_user_id=BOT,
                     guild_name="Eval Guild",
+                    guild_id=GUILD,
                 ),
             ),
             summarize=None,
