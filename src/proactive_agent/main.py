@@ -94,6 +94,7 @@ async def run() -> None:
             bot_user_id=identity.user_id,
             identity_note=identity.note,
             guild_name=guild.get("name") or guild_id,
+            guild_id=guild_id,
         )
         agent = build_proactive_agent(agent_model, system_prompt=system_prompt)
         summarize_web = WebSummarizer(
@@ -206,6 +207,7 @@ async def run() -> None:
             bot_user_id=identity.user_id,
             identity_note=identity.note,
             guild_name=guild.get("name") or guild_id,
+            guild_id=guild_id,
         )
 
     dream_service = DreamService(

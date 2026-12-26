@@ -207,6 +207,7 @@ def test_what_the_system_prompt_says_about_the_two_ids(label):
         bot_user_id=identity.user_id,
         identity_note=identity.note,
         guild_name="Smarter Dev",
+        guild_id="3",
     )
     assert prompt.startswith(f"You are {expected['name']}, a member of the Smarter Dev")
     assert f"messages.{expected['note']} One guild-wide" in prompt
@@ -214,7 +215,12 @@ def test_what_the_system_prompt_says_about_the_two_ids(label):
 
 def test_with_nothing_configured_the_prompt_is_the_one_id_prompt():
     identity = identities("unset").for_prompt("smarter-bot")
-    plain = {"bot_display_name": "smarter-bot", "bot_user_id": OLD, "guild_name": "S"}
+    plain = {
+        "bot_display_name": "smarter-bot",
+        "bot_user_id": OLD,
+        "guild_name": "S",
+        "guild_id": "3",
+    }
 
     assert identity.note == ""
     prompt = build_guild_agent_system_prompt(**plain, identity_note=identity.note)

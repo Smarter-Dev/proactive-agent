@@ -12,3 +12,4 @@ Use repeat_every_seconds only for regular checks. Set repeat_count when
 there is a natural end. Cancel a series when it stops being useful or a
 member asks you to stop. Then finish with a one-sentence note on what
 you did and why.
+Never set a follow-up of any kind about a member's mental health.

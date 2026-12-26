@@ -216,7 +216,7 @@ def test_tool_schema_offers_kind():
 
 def test_system_prompt_states_the_member_stance():
     prompt = build_guild_agent_system_prompt(
-        bot_display_name="bot", bot_user_id="1", guild_name="g"
+        bot_display_name="bot", bot_user_id="1", guild_name="g", guild_id="2"
     )
 
     assert "YOU ARE A MEMBER, NOT A SERVICE" in prompt
