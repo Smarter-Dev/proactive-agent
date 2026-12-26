@@ -524,7 +524,10 @@ def tool_calls_since(history, start: int) -> list[dict]:
 
 def build_engine(api: FakeAPI, discord: FakeDiscord, capabilities: dict):
     system_prompt = build_guild_agent_system_prompt(
-        bot_display_name="Smarter Dev", bot_user_id=BOT, guild_name="Eval Guild"
+        bot_display_name="Smarter Dev",
+        bot_user_id=BOT,
+        guild_name="Eval Guild",
+        guild_id=GUILD,
     )
     agent_model = build_model(AGENT_MODEL)
     runner = KimiAgentRunner(

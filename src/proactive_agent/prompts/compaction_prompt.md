@@ -37,4 +37,8 @@ FACTS. Anything the owner or an admin stated or corrected that is still true
 (and is not already in the FACTS of YOUR MEMORY) belongs in this note, with who
 said it, so the nightly review can keep it.
 
+MENTAL HEALTH. Leave out everything about a member's mental health, self-harm
+or crisis, including what was done about it and what mods said. It is not an
+open conversation, a follow-up or something you learned about them.
+
 Do not call any tool for this: reply with the note only.
