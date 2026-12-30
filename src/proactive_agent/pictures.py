@@ -23,13 +23,18 @@ _PATCH_SIDE = 28
 _HIGH_RESOLUTION = (2_576, 4_784)
 _STANDARD = (1_568, 1_568)
 _CLAUDE_VERSION = re.compile(r"claude-[a-z]+-(\d+)(?:-(\d{1,2}))?(?!\d)")
-# The web API refuses a saved history over 11,534,336 bytes (Skrift's request
-# body cap). A history that starts a wake at or under HISTORY_BYTES, base64
-# included, has room for a full wake: its raw pictures (5.4 MB as base64, see
-# web_read_sources), raw text and about 2 MB of file reads.
-HISTORY_BYTES = 3_000_000
+# The web API refuses a saved history over history.SAVE_CAP bytes. A history
+# that starts a wake at or under HISTORY_BYTES, base64 included, has room for a
+# full wake's raw pictures (5.4 MB as base64, see web_read_sources) and raw
+# text, and about 500 KB of file reads; a save carried past the cap by more is
+# refused and folded at the next wake.
+HISTORY_BYTES = 5_500_000
 # Room for one more wake's ten under the API's limits for one request.
 HISTORY_PICTURES = 40
+# The most a compaction keeps verbatim behind its note, far enough under the
+# two limits above that several wakes fit before the next one.
+TAIL_BYTES = 1_000_000
+TAIL_PICTURES = 10
 _JPEG_QUALITIES = (95, 85, 70, 55)
 
 

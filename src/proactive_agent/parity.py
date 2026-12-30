@@ -227,17 +227,21 @@ async def web_search(ctx, query: str) -> list[dict[str, str]]:
 async def web_read(ctx, url: str, instruction: str = "", raw: bool = False):
     """Read a URL — web page, PDF, YouTube, image/audio, or a message <attachment> — and get a summary guided by `instruction`; say what to look for. `raw=true` gives you the thing itself instead: an image (jpeg, png, gif, webp) as the picture, or a text file, page or PDF as its whole text (an error if over 40,000 characters; audio and video can't be raw). Use raw only when a summary can't carry the full meaning, such as looking at an image with no purpose but to see it; otherwise leave it false."""
     if len(url) > web_fetch.MAX_LINK_CHARS:
-        return {
-            "url": "",
-            "error": "link_too_long",
-            "detail": "That link is too long to open.",
-        }
+        return _unattributable(
+            {
+                "url": "",
+                "error": "link_too_long",
+                "detail": "That link is too long to open.",
+            }
+        )
     gate = _AttachmentGate(ctx.deps)
     try:
         attachment = discord_attachment(url)
     except safe_fetch.FetchRefused as error:
         _count_refusal()
-        return {"url": unsigned(url), "error": error.code, "detail": error.detail}
+        return _unattributable(
+            {"url": unsigned(url), "error": error.code, "detail": error.detail}
+        )
     # An attachment link is a member's file and opens it for anyone holding it.
     await _post_status(
         ctx, "Reading an attachment" if attachment else f"Reading <{url}>"
@@ -329,6 +333,8 @@ class _AttachmentGate:
                 self.facts.append(message.privacy_facts())
                 self._seen[attachment] = listed.url or None
             elif self.restricted:
+                # The call's arguments still hold the signed link.
+                self.unverified = True
                 _count_refusal()
                 raise safe_fetch.FetchRefused(
                     "attachment_unavailable",
@@ -373,22 +379,30 @@ async def _find_attachment(deps: ProactiveDeps, attachment: tuple[str, str]):
 
 def _attributed(answer, gate: _AttachmentGate):
     """The tool's answer, carrying whose message an attachment came from, so
-    the privacy scrub and purge treat it as that message. A summary or error
-    is a dict; a raw read is its text, or a picture's line and bytes, and the
-    ledger beside a picture stands for both."""
+    the privacy scrub and purge treat it as that message. An error counts too:
+    the call's arguments hold the signed link, and they go only when the
+    result does. A summary or error is a dict, ledgered as its JSON text; a
+    raw read is its text, or a picture's line and bytes, and the ledger beside
+    a picture stands for both."""
     facts = tuple(gate.facts)
-    unverified = gate.unverified and not _failed(answer)
-    if not facts and not unverified:
+    if gate.unverified:
+        return _unattributable(answer)
+    if not facts:
         return answer
+    return _ledgered(answer, lambda text: LedgeredText.from_parts([(text, facts)]))
+
+
+def _unattributable(answer) -> ToolReturn:
+    """An answer about a link nobody could tie to a message: any privacy rule
+    or purge withholds it, and the link in the call with it."""
+    return _ledgered(answer, LedgeredText.unverified)
+
+
+def _ledgered(answer, ledger: Callable[[str], LedgeredText]) -> ToolReturn:
     if isinstance(answer, dict):
         answer = json.dumps(answer, ensure_ascii=False)
     text = answer[0] if isinstance(answer, list) else answer
-    ledger = (
-        LedgeredText.unverified(text)
-        if unverified
-        else LedgeredText.from_parts([(text, facts)])
-    )
-    return ToolReturn(return_value=answer, metadata=ledger.metadata())
+    return ToolReturn(return_value=answer, metadata=ledger(text).metadata())
 
 
 async def _read_raw(

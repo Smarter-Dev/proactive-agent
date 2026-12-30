@@ -48,6 +48,8 @@ from proactive_agent.message_privacy import LedgeredText
 from proactive_agent.pictures import (
     HISTORY_BYTES,
     HISTORY_PICTURES,
+    TAIL_BYTES,
+    TAIL_PICTURES,
     picture_tokens,
     pictures,
 )
@@ -1049,13 +1051,17 @@ def is_summary_only(history: list[ModelMessage]) -> bool:
     return len(history) == 2 and leading_note_pair(history) is not None
 
 
+def _heavier_than(history: list[ModelMessage], size: int, count: int) -> bool:
+    return bool(history) and (
+        len(pictures(history)) > count
+        or len(ModelMessagesTypeAdapter.dump_json(history)) > size
+    )
+
+
 def outgrown(history: list[ModelMessage]) -> bool:
     """Whether ``history`` is too large to keep whatever its tokens: its saved
     bytes or its pictures."""
-    return bool(history) and (
-        len(pictures(history)) > HISTORY_PICTURES
-        or len(ModelMessagesTypeAdapter.dump_json(history)) > HISTORY_BYTES
-    )
+    return _heavier_than(history, HISTORY_BYTES, HISTORY_PICTURES)
 
 
 async def compact_agent_history(
@@ -1069,8 +1075,9 @@ async def compact_agent_history(
     """Fold old wakes into a summary once the history outgrows the limit, in
     estimated tokens or in size (``outgrown``), or when ``forced``.
 
-    A kept tail that is itself outgrown is cut at a later turn, the last
-    resort being the note alone. Both halves are cut on a turn boundary, so
+    The kept tail stays well under those limits (``TAIL_BYTES``,
+    ``TAIL_PICTURES``), so the next wakes do not compact again: a heavier one
+    is cut at a later turn, the last resort being the note alone. Both halves are cut on a turn boundary, so
     neither the folded half nor the kept tail ever splits a tool call from
     its return.
     """
@@ -1078,13 +1085,13 @@ async def compact_agent_history(
     if not crowded and estimated_history_tokens(history) <= token_limit:
         return history
     cut = fold_boundary(history, keep_messages)
-    if crowded:
+    if crowded or (cut and _heavier_than(history[cut:], TAIL_BYTES, TAIL_PICTURES)):
         cut = next(
             (
                 index
                 for index in range(cut or 1, len(history))
                 if starts_wake_turn(history[index])
-                and not outgrown(history[index:])
+                and not _heavier_than(history[index:], TAIL_BYTES, TAIL_PICTURES)
             ),
             len(history),
         )

@@ -9,7 +9,7 @@ import random
 import pytest
 from PIL import Image
 from purge_fakes import GUILD as PURGE_GUILD
-from purge_fakes import TARGET
+from purge_fakes import TARGET, TARGET_NAME
 from pydantic_ai import BinaryContent
 from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
@@ -22,22 +22,47 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import FunctionModel
 from selective_fixture import CHANNEL, GUILD, discord_records
-from test_attachments import KAI, NIA, Discord, Rules, Wake, cat, picture, record
+from test_attachments import (
+    KAI,
+    NIA,
+    Discord,
+    Rules,
+    Wake,
+    answered,
+    cat,
+    picture,
+    record,
+)
 from test_attachments import web as web  # noqa: F401 — fixture
-from test_purge import Replica, command, honest_model, stored_v1, submit
+from test_purge import (
+    Replica,
+    command,
+    honest_model,
+    pending_count,
+    stored_v1,
+    submit,
+)
 from test_purge import redis_client as redis_client  # noqa: F401 — fixture
 from test_queue import envelope as queued
 from worker_harness import Guild
 
+from proactive_agent import history as history_module
 from proactive_agent import web_read_sources
 from proactive_agent.agent import (
     TOOL_CALL_LIMIT,
     KimiAgentRunner,
+    compact_agent_history,
     estimated_history_tokens,
     outgrown,
     without_stored_instructions,
 )
-from proactive_agent.history import GuildHistoryRepository, build_snapshot
+from proactive_agent.api import ApplicationAPIError
+from proactive_agent.history import (
+    GuildHistoryRepository,
+    build_snapshot,
+    over_save_cap,
+)
+from proactive_agent.keys import legacy_history_key
 from proactive_agent.optout_gate import scrub_history, without_members_files
 from proactive_agent.parity import (
     RAW_IMAGES_PER_WAKE,
@@ -48,6 +73,8 @@ from proactive_agent.parity import (
 from proactive_agent.pictures import (
     HISTORY_BYTES,
     HISTORY_PICTURES,
+    TAIL_BYTES,
+    TAIL_PICTURES,
     fitted_size,
     picture_limit,
     pictures,
@@ -220,7 +247,11 @@ async def test_a_picture_is_resized_only_over_the_models_limit(
         "https://example.com/a", limit=picture_limit(model)
     )
 
-    assert (read.width, read.height) == expected == fitted_size(*size, picture_limit(model))
+    assert (
+        (read.width, read.height)
+        == expected
+        == fitted_size(*size, picture_limit(model))
+    )
     assert read.media_type == f"image/{fmt.lower()}"
     assert Image.open(io.BytesIO(read.data)).size == expected
     assert (read.data == data) == (size == expected)
@@ -265,7 +296,10 @@ async def read_from_kai(web, url: str, served, discord=None) -> Wake:
 
 
 SERVED = {
-    "text": (UNSIGNED.replace("cat.png", "notes.txt"), (b"my secret plan", "text/plain")),
+    "text": (
+        UNSIGNED.replace("cat.png", "notes.txt"),
+        (b"my secret plan", "text/plain"),
+    ),
     "picture": (UNSIGNED, (picture(), "image/png")),
 }
 
@@ -383,13 +417,14 @@ def test_the_largest_kept_history_and_a_full_wake_still_save():
     assert outgrown(turn(1, [binary(HISTORY_BYTES * 3 // 4)]))
     assert outgrown(turn(1, "a" * HISTORY_BYTES))
 
-    # A whole 20,000 character file in each read, one byte a character.
-    assert save_bytes(kept + worst_wake("line of notes\n" * 1_428)) < SAVE_CAP
-    # Three bytes a character: the file reads can carry the save past the cap,
-    # and the refused save is folded at the next wake.
-    over = kept + worst_wake("\u8a18" * 20_000)
+    # A full budget of pictures and raw text, and about 400 KB of file reads.
+    assert save_bytes(kept + worst_wake("line of notes\n" * 340)) < SAVE_CAP
+    # Heavy file reads carry the save past the cap: the refused save is folded
+    # at the next wake.
+    over = kept + worst_wake("line of notes\n" * 1_428)
     assert save_bytes(over) > SAVE_CAP
     assert outgrown(over)
+    assert over_save_cap(json.loads(ModelMessagesTypeAdapter.dump_json(over)))
 
 
 async def test_a_refused_save_makes_the_next_wake_fold_first():
@@ -485,3 +520,238 @@ async def test_the_runtime_folds_the_wake_after_a_refused_save():
 
     assert len(folded) == 1
     await worker.stop()
+
+
+async def picture_wakes(web, side: int, count: int = 12) -> list[int]:
+    """``count`` wakes of the real runner, one raw picture each; the numbers of
+    the wakes that compacted first."""
+    url = "https://example.com/a.png"
+    web.files[url] = (noise(side, side), "image/png")
+    compacted: list[int] = []
+    number = 0
+
+    async def summarize(_messages):
+        compacted.append(number)
+        return "note", {}
+
+    runner = Wake().runner
+    runner.agent = build_proactive_agent(reading([], [{"url": url}]), system_prompt="s")
+    runner.summarize = summarize
+    for number in range(1, count + 1):  # noqa: B007 — read by summarize
+        wake = Wake()
+        wake.runner = runner
+        await wake.run()
+    return compacted
+
+
+async def test_pictures_wake_after_wake_do_not_compact_every_time(web):
+    assert 1_000_000 < len(noise(600, 600)) < 1_100_000
+
+    compacted = await picture_wakes(web, 600)
+
+    assert compacted
+    gaps = [
+        later - earlier
+        for earlier, later in zip(compacted, compacted[1:], strict=False)
+    ]
+    assert all(gap >= 3 for gap in [compacted[0] - 1, *gaps])
+
+
+async def summarized_tail(history, **kwargs) -> list:
+    async def summarize(_messages):
+        return "note"
+
+    compacted = await compact_agent_history(
+        history, token_limit=10**9, summarize=summarize, **kwargs
+    )
+    return compacted[2:]
+
+
+async def test_a_compaction_keeps_a_small_tail():
+    half = binary(TAIL_BYTES // 2)
+    big = turn(1, [binary(HISTORY_BYTES * 3 // 4)])
+
+    newest = turn(3, [half])
+    assert await summarized_tail(big + turn(2, [half]) + newest) == newest
+    # A newest wake alone over the limit leaves the note alone.
+    assert await summarized_tail(big + turn(2, [binary(TAIL_BYTES)])) == []
+    # So does one with too many pictures.
+    crowd = turn(2, [binary(8)] * (TAIL_PICTURES + 1))
+    assert await summarized_tail(big + crowd) == []
+    fits = turn(2, [binary(8)] * TAIL_PICTURES)
+    assert await summarized_tail(turn(1, [binary(8)]) + fits, forced=True) == fits
+
+
+async def test_a_token_compaction_keeps_its_tail_unless_it_is_too_large():
+    async def summarize(_messages):
+        return "note"
+
+    async def tail(history) -> list:
+        compacted = await compact_agent_history(
+            history, token_limit=1, summarize=summarize, keep_messages=8
+        )
+        return compacted[2:]
+
+    small = turn(1, "a") + turn(2, "b") + turn(3, "c")
+    assert await tail(small) == small[-8:]
+    newest = turn(3, "c")
+    assert await tail(turn(1, "a") + turn(2, "b" * TAIL_BYTES) + newest) == newest
+
+
+# Every way a read of an attachment can end in an error.
+LONG = "&pad=" + "a" * 9_000
+FAILURES = {
+    "too_long": ("notes.txt", (b"a" * (RAW_TEXT_LIMIT + 1), "text/plain"), ""),
+    "raw_unsupported": ("song.mp3", (b"ID3 audio", "audio/mpeg"), ""),
+    "fetch_failed": ("gone.txt", None, ""),
+    "link_too_long": ("notes.txt", (b"text", "text/plain"), LONG),
+    "attachment_unavailable": ("notes.txt", (b"text", "text/plain"), ""),
+}
+
+
+@pytest.mark.parametrize("case", FAILURES)
+async def test_a_failed_read_leaves_no_signed_link_behind(web, case):
+    filename, served, padding = FAILURES[case]
+    unsigned = UNSIGNED.replace("cat.png", filename)
+    if served:
+        web.files[unsigned] = served
+    signed = f"{unsigned}?ex=ffffffff&hm=fresh{padding}"
+    # No message is found; a rule about anyone refuses the read outright.
+    rules = Rules(NIA) if case == "attachment_unavailable" else None
+    wake = await Wake(
+        {"url": signed, "raw": True}, discord=Discord([], rules), rules=rules
+    ).run()
+
+    (answer,) = wake.returns()
+    assert answered(answer)["error"] == case
+    history = wake.dumped()
+    assert "hm=fresh" in json.dumps(history)
+    assert not history_needs_no_fold(history, KAI, [])
+
+    for cleaned in (
+        scrub_history(history, Rules(NIA)),
+        without_members_files(history, KAI),
+    ):
+        assert BLOCKED_LINE in json.dumps(cleaned)
+        assert "hm=fresh" not in json.dumps(cleaned)
+        assert filename not in json.dumps(cleaned)
+
+
+async def test_a_long_link_is_covered_even_when_the_message_is_found(web):
+    signed = f"{SIGNED}{LONG}"
+    found = Discord([record(cat(SIGNED), author=KAI)])
+    history = (await Wake({"url": signed}, discord=found).run()).dumped()
+
+    assert "hm=fresh" not in json.dumps(scrub_history(history, Rules(KAI)))
+    assert "hm=fresh" not in json.dumps(without_members_files(history, KAI))
+
+
+def naming(user_id: str) -> list[dict]:
+    return dumped(turn(1, f"<@{user_id}> said a secret plan"))
+
+
+def refusing_over_the_cap(world, monkeypatch, cap: int = 4_000) -> None:
+    """The web API with a small body cap."""
+    monkeypatch.setattr(history_module, "SAVE_CAP", cap)
+    monkeypatch.setattr(history_module, "_SAVE_ENVELOPE", 0)
+    put = world.put_history
+
+    async def put_history(snapshot):
+        if over_save_cap(snapshot.history):
+            raise ApplicationAPIError(413, "too large")
+        await put(snapshot)
+
+    monkeypatch.setattr(world, "put_history", put_history)
+
+
+async def refused_save(redis_client, world, history) -> Replica:
+    """Postgres names the member, and the newer save of ``history``, which
+    does not, was refused."""
+    world.durable[PURGE_GUILD] = build_snapshot(PURGE_GUILD, naming(TARGET), revision=3)
+    replica = Replica(redis_client, world, honest_model([]), name="a", debounce=0)
+    await replica.writer.save(
+        guild_id=PURGE_GUILD, history=history, previous_revision=3
+    )
+    await replica.writer.flush(PURGE_GUILD)
+    assert TARGET in json.dumps(world.durable[PURGE_GUILD].history)
+    return replica
+
+
+CLEAN_AND_LARGE = dumped(turn(2, "the same line\n" * 600))
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_a_purge_after_a_refused_save_replaces_the_stored_copy(
+    redis_client, world, monkeypatch, restart, legacy
+):
+    refusing_over_the_cap(world, monkeypatch)
+    replica = await refused_save(redis_client, world, CLEAN_AND_LARGE)
+    # The fixture seeds a legacy key.
+    await redis_client.delete(legacy_history_key(PURGE_GUILD))
+    if legacy:
+        await redis_client.set(
+            legacy_history_key(PURGE_GUILD), json.dumps(naming(TARGET))
+        )
+    if restart:
+        replica = Replica(redis_client, world, honest_model([]), name="b")
+    await replica.consumer.initialize()
+    await submit(redis_client, command())
+
+    assert await replica.consumer.poll_once() == 1
+
+    (ack,) = world.acks
+    assert ack["outcome"] == "purged"
+    assert TARGET not in json.dumps(world.durable[PURGE_GUILD].history)
+    assert TARGET_NAME not in json.dumps(world.durable[PURGE_GUILD].history)
+    assert not over_save_cap(world.durable[PURGE_GUILD].history)
+    assert not replica.writer.was_refused_as_too_large(PURGE_GUILD)
+    assert not await redis_client.exists(legacy_history_key(PURGE_GUILD))
+    assert await pending_count(redis_client) == 0
+
+
+async def lagging_purge(redis_client, world, history, broken=None) -> None:
+    """A purge where Postgres names the member and the newer v1 ``history``
+    does not; no legacy key."""
+    await redis_client.delete(legacy_history_key(PURGE_GUILD))
+    world.durable[PURGE_GUILD] = build_snapshot(PURGE_GUILD, naming(TARGET), revision=3)
+    await GuildHistoryRepository(redis_client, world).cache(
+        build_snapshot(PURGE_GUILD, history, revision=4)
+    )
+    replica = Replica(redis_client, world, honest_model([]), name="a")
+    if broken == "save":
+        world.fail_puts = True
+    elif broken == "compaction":
+
+        async def failing(messages, **_kwargs):
+            raise RuntimeError("provider down")
+
+        replica.consumer._compact = failing
+    await replica.consumer.initialize()
+    await submit(redis_client, command())
+    await replica.consumer.poll_once()
+
+
+async def test_a_purge_replaces_a_lagging_copy_without_a_fold(redis_client, world):
+    history = dumped(turn(2, "small"))
+
+    await lagging_purge(redis_client, world, history)
+
+    assert [ack["outcome"] for ack in world.acks] == ["purged"]
+    assert world.durable[PURGE_GUILD].history == history
+
+
+@pytest.mark.parametrize(
+    ("broken", "large"), [("compaction", True), ("save", True), ("save", False)]
+)
+async def test_a_purge_that_cannot_replace_the_stored_copy_stays_pending(
+    redis_client, world, monkeypatch, broken, large
+):
+    refusing_over_the_cap(world, monkeypatch)
+    history = CLEAN_AND_LARGE if large else dumped(turn(2, "small"))
+
+    await lagging_purge(redis_client, world, history, broken)
+
+    assert [ack["outcome"] for ack in world.acks] == ["failed"]
+    assert TARGET in json.dumps(world.durable[PURGE_GUILD].history)
+    assert await pending_count(redis_client) == 1

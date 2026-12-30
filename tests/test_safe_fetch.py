@@ -20,6 +20,7 @@ from test_attachments import (
     Discord,
     Rules,
     Wake,
+    answered,
     cat,
     pdf,
     picture,
@@ -191,7 +192,7 @@ async def test_a_redirect_inward_is_refused(web, raw, path):
     wake = await Wake({"url": web.url(path), "raw": raw}).run()
 
     (answer,) = wake.returns()
-    assert answer.content["error"] == "blocked_address"
+    assert answered(answer)["error"] == "blocked_address"
     assert web.requests == [("files.test", path)]
 
 
@@ -265,7 +266,7 @@ async def test_a_blocked_members_file_behind_a_proxy_link_is_not_fetched(web, ur
     wake = await Wake({"url": url, "raw": raw}, rules=Rules(KAI)).run()
 
     (answer,) = wake.returns()
-    assert answer.content["error"] == "attachment_unavailable"
+    assert answered(answer)["error"] == "attachment_unavailable"
     assert web.requests == []
 
 
@@ -297,7 +298,7 @@ async def test_a_redirect_to_a_blocked_members_file_is_not_downloaded(
     wake = await Wake({"url": web.url(path), "raw": raw}, rules=Rules(KAI)).run()
 
     (answer,) = wake.returns()
-    assert answer.content["error"] == "attachment_unavailable"
+    assert answered(answer)["error"] == "attachment_unavailable"
     assert web.requests == [("files.test", path)]
     refusals = [r.getMessage() for r in caplog.records if "refused an" in r.message]
     assert len(refusals) == 1
@@ -315,7 +316,7 @@ async def test_the_page_readers_own_redirect_is_checked(web, monkeypatch):
     for raw in (True, False):
         wake = await Wake({"url": web.url("/page"), "raw": raw}, rules=Rules(KAI)).run()
         (answer,) = wake.returns()
-        assert answer.content["error"] == "attachment_unavailable"
+        assert answered(answer)["error"] == "attachment_unavailable"
 
 
 async def test_a_redirect_to_a_visible_file_is_that_members_read(web):
@@ -497,7 +498,7 @@ async def test_an_unwalked_link_is_not_given_to_the_reader_under_rules(
     wake = await Wake({"url": web.url("/dead"), "raw": raw}, rules=Rules(KAI)).run()
 
     (answer,) = wake.returns()
-    assert answer.content["error"] == "fetch_failed"
+    assert answered(answer)["error"] == "fetch_failed"
     assert asked == []
 
 
@@ -783,7 +784,7 @@ async def test_an_invisible_character_does_not_get_past_the_block(web, unseen, r
 
     (answer,) = wake.returns()
     # A link with a tab or newline doesn't parse, so it is refused as that.
-    assert answer.content["error"] in ("attachment_unavailable", "unsupported_url")
+    assert answered(answer)["error"] in ("attachment_unavailable", "unsupported_url")
     assert web.connected == []
 
 
@@ -796,7 +797,7 @@ async def test_an_over_long_link_is_refused(web, raw):
     wake = await Wake({"url": url, "raw": raw}).run()
 
     (answer,) = wake.returns()
-    assert answer.content["error"] == "link_too_long"
+    assert answered(answer)["error"] == "link_too_long"
     assert web.connected == []
 
 
@@ -818,7 +819,7 @@ async def test_an_oddly_wrapped_attachment_never_gets_past_the_block(web, url, r
     wake = await Wake({"url": url, "raw": raw}, rules=Rules(KAI)).run()
 
     (answer,) = wake.returns()
-    assert answer.content["error"] == "attachment_unavailable"
+    assert answered(answer)["error"] == "attachment_unavailable"
     assert web.connected == []
 
 

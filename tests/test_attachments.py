@@ -47,6 +47,13 @@ STALE = f"{UNSIGNED}?ex=1&is=1&hm=stale"
 FRESH = f"{UNSIGNED}?ex={int(time.time()) + 3600:x}&is=2&hm=fresh"
 
 
+def answered(answer) -> dict:
+    """An error answer as the model is sent it: a dict, or the JSON text of
+    one when the privacy ledger covers it."""
+    content = answer.content
+    return json.loads(content) if isinstance(content, str) else content
+
+
 def picture(width=4, height=3, fmt="PNG") -> bytes:
     out = io.BytesIO()
     Image.new("RGB", (width, height), "red").save(out, fmt)
@@ -363,7 +370,7 @@ async def test_an_unseen_members_attachment_is_refused_while_rules_apply(web):
     wake = await Wake({"url": FRESH, "raw": True}, rules=Rules(KAI)).run()
 
     (answer,) = wake.returns()
-    assert answer.content["error"] == "attachment_unavailable"
+    assert answered(answer)["error"] == "attachment_unavailable"
     assert web.fetched == []
 
 
@@ -371,7 +378,7 @@ async def test_an_expired_link_with_no_message_says_so(web):
     wake = await Wake({"url": STALE, "raw": True}, discord=Discord([])).run()
 
     (answer,) = wake.returns()
-    assert answer.content["error"] == "link_expired"
+    assert answered(answer)["error"] == "link_expired"
 
 
 async def test_the_status_line_does_not_post_an_attachment_link(web):
