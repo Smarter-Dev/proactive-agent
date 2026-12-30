@@ -102,7 +102,9 @@ def names_blocked_user(text: str, blocked_users) -> bool:
     return scrub_blocked_ids(text, blocked_users) != text
 
 
-def blank_blocked_lines(text: str, blocked_users) -> str:
+def blank_blocked_lines(
+    text: str, blocked_users, *, withhold_unreadable: bool = True
+) -> str:
     """A transcript-bearing text saved without a ledger, with opted-out
     members removed.
 
@@ -111,14 +113,17 @@ def blank_blocked_lines(text: str, blocked_users) -> str:
     LEGACY_REMAINDER_WITHHELD: its message may run on over several lines,
     and one of them may look like another member's line. Under any rule, a
     line that starts like a transcript line but whose author cannot be read
-    is withheld the same way. Blocked ids are scrubbed from the lines kept.
+    is withheld the same way, unless ``withhold_unreadable`` is off. Blocked
+    ids are scrubbed from the lines kept.
     """
     if blocked_users is None:
         return text
     lines = text.split("\n")
     kept: list[str] = []
     for position, line in enumerate(lines):
-        if _transcript_line_withheld(line.lstrip(), blocked_users):
+        if _transcript_line_withheld(
+            line.lstrip(), blocked_users, withhold_unreadable=withhold_unreadable
+        ):
             kept.append(BLOCKED_LINE)
             if position + 1 < len(lines):
                 kept.append(LEGACY_REMAINDER_WITHHELD)
@@ -127,7 +132,9 @@ def blank_blocked_lines(text: str, blocked_users) -> str:
     return "\n".join(kept)
 
 
-def _transcript_line_withheld(line: str, blocked_users) -> bool:
+def _transcript_line_withheld(
+    line: str, blocked_users, *, withhold_unreadable: bool
+) -> bool:
     """Whether the list hides the message this saved line starts. Nothing
     saved with it says it was addressed to the bot, so a selective member's
     line counts as not addressed."""
@@ -137,7 +144,9 @@ def _transcript_line_withheld(line: str, blocked_users) -> bool:
             member["author_id"], member["message_id"], addressed=False
         )
     return (
-        blocked_users.has_restrictions and TRANSCRIPT_LINE_START.match(line) is not None
+        withhold_unreadable
+        and blocked_users.has_restrictions
+        and TRANSCRIPT_LINE_START.match(line) is not None
     )
 
 
@@ -236,10 +245,15 @@ def _scrub_content(content, blocked_users):
 
 
 def _scrubbed_value(value, blocked_users):
-    """A JSON value with every string in it, keys included, checked like an
-    unledgered tool result, and a blocked user's numeric id replaced."""
+    """A JSON value with blocked users taken out of every string in it, keys
+    included, and a blocked user's numeric id replaced.
+
+    The agent wrote these strings, so a line such as ``[#rules]`` or
+    ``[id=3]`` is its own text and stays: only a line that names a hidden
+    member's message is withheld.
+    """
     if isinstance(value, str):
-        return _scrub_unledgered_text(value, blocked_users)
+        return blank_blocked_lines(value, blocked_users, withhold_unreadable=False)
     if isinstance(value, dict):
         return {
             scrub_blocked_ids(key, blocked_users): _scrubbed_value(item, blocked_users)
@@ -247,7 +261,7 @@ def _scrubbed_value(value, blocked_users):
         }
     if isinstance(value, list):
         return [_scrubbed_value(item, blocked_users) for item in value]
-    if type(value) is int and _blocked(blocked_users, value):
+    if type(value) is int and 0 < value < 2**64 and _blocked(blocked_users, value):
         return "[blocked user]"
     return value
 
@@ -256,21 +270,20 @@ def _scrubbed_args(args, blocked_users):
     """A tool call's arguments, scrubbed; ``args`` itself when nothing matched.
 
     An object stays an object. A JSON string is checked decoded, so no escape
-    hides a line, and re-encoded only when something matched. A string that
-    is not JSON is checked as the text it is.
+    hides a line, and re-encoded only when something matched, escaped so that
+    half a surrogate pair can still be saved. A string that is not JSON, or
+    holds a number or nesting Python will not read, is checked as the text
+    it is.
     """
-    decoded = args
     if isinstance(args, str):
         try:
             decoded = json.loads(args)
-        except json.JSONDecodeError:
-            decoded = args
-    scrubbed = _scrubbed_value(decoded, blocked_users)
-    if scrubbed == decoded:
-        return args
-    if isinstance(args, str) and decoded is not args:
-        return json.dumps(scrubbed, ensure_ascii=False)
-    return scrubbed
+            scrubbed = _scrubbed_value(decoded, blocked_users)
+            return args if scrubbed == decoded else json.dumps(scrubbed)
+        except (ValueError, RecursionError):
+            pass
+    scrubbed = _scrubbed_value(args, blocked_users)
+    return args if scrubbed == args else scrubbed
 
 
 def scrub_history(history: list[dict], blocked_users) -> list[dict]:
@@ -280,10 +293,10 @@ def scrub_history(history: list[dict], blocked_users) -> list[dict]:
     or a brief's on its model request) is filtered message by message and
     its ledger updated to match. An unledgered summary tool's result is
     withheld whole while any rule applies. Any other user-prompt or
-    tool-return string content goes through blank_blocked_lines. So does
-    every string in a tool call's arguments and in a retry prompt. Everything
-    else is kept as is. The input is not mutated, and scrubbing a scrubbed
-    history changes nothing.
+    tool-return string content goes through blank_blocked_lines. Strings in a
+    tool call's arguments and in a retry prompt lose hidden members' lines
+    and ids (_scrubbed_value). Everything else is kept as is. The input is not
+    mutated, and scrubbing a scrubbed history changes nothing.
     """
     if blocked_users is None:
         return history

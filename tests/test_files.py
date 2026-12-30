@@ -19,7 +19,7 @@ from proactive_agent.agent import KimiAgentRunner, ToolBudget
 from proactive_agent.api import ApplicationAPI
 from proactive_agent.credentials import encode_credential
 from proactive_agent.files import (
-    FILE_TOOL_NAMES,
+    FILE_TOOLS,
     create_file,
     delete_file,
     edit_file,
@@ -84,7 +84,7 @@ async def test_files_wire_and_budget(caplog):
         ]
         ctx.deps.budget = ToolBudget(limit=0, reserve=0)
         for tool in parity_tool_functions():
-            if tool.__name__ in FILE_TOOL_NAMES:
+            if tool.__name__ in {file_tool.__name__ for file_tool in FILE_TOOLS}:
                 await tool(ctx)
         assert len(requests) == 6
         assert "private" not in caplog.text and "detail" not in caplog.text

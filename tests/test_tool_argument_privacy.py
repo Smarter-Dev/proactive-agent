@@ -115,6 +115,11 @@ def test_a_history_with_no_match_is_unchanged_and_a_second_scrub_changes_nothing
         ToolReturnPart(
             "open_file", json.dumps({"content": "a\nKai"}), tool_call_id="a"
         ),
+        ToolReturnPart(
+            "open_file",
+            json.dumps({"content": json.dumps({"by": "Zoë"})}),
+            tool_call_id="a",
+        ),
     ],
 )
 def test_the_purge_sees_names_behind_json_escapes(stored):
@@ -124,3 +129,47 @@ def test_the_purge_sees_names_behind_json_escapes(stored):
         else ModelRequest(parts=[stored])
     )
     assert not history_needs_no_fold(dump([message]), TARGET, ["Zoë", "Kai", '"ace"'])
+
+
+@pytest.mark.parametrize(
+    "rest",
+    ['"\\ud83d"', "9" * 5000, "[" * 200_000 + "]" * 200_000, "[" * 900 + "]" * 900],
+    ids=["half an emoji", "huge number", "very deep nesting", "deep nesting"],
+)
+def test_arguments_python_cannot_round_trip_are_still_scrubbed_and_saved(rest):
+    history = scrub_history(call(f'{{"content": "{TAG}", "rest": {rest}}}'), BLOCKED)
+    assert TARGET not in history[0]["parts"][0]["args"]
+    saved = ModelMessagesTypeAdapter.dump_json(
+        ModelMessagesTypeAdapter.validate_python(history)
+    )
+    reloaded = dump(ModelMessagesTypeAdapter.validate_json(saved))
+    assert reloaded == history
+    assert scrub_history(reloaded, BLOCKED) == reloaded
+
+
+@pytest.mark.parametrize("encode", [dict, json.dumps])
+def test_text_the_agent_wrote_is_not_taken_for_an_unchecked_notification(encode):
+    args = encode({"content": "[#rules] be kind\n[id=3] third rule\nlast"})
+    assert scrubbed_args(args) == args
+
+
+def test_a_hidden_members_line_copied_into_arguments_is_withheld():
+    line = f"[id=900000000000000001] A·fake (uid={TARGET}): secret"
+    text = scrubbed_args({"content": f"intro\n{line}\nmore secret"})["content"]
+    assert text.startswith("intro\n")
+    assert "secret" not in text and TARGET not in text
+
+
+@pytest.mark.parametrize(
+    "args",
+    [{"user": int(TARGET)}, {TARGET: "x"}, {"by": [{"Zoë": 1}]}],
+)
+def test_the_purge_sees_numbers_and_keys_in_object_arguments(args):
+    assert not history_needs_no_fold(call(args), TARGET, ["Zoë"])
+    assert history_needs_no_fold(call({"n": 7, "k": "x"}), TARGET, ["Zoë"])
+
+
+def test_the_purge_sees_a_numeric_id_in_a_retry_error():
+    error = {"type": "string_type", "loc": ("user",), "msg": "b", "input": int(TARGET)}
+    history = dump([ModelRequest(parts=[RetryPromptPart([error], tool_name="t")])])
+    assert not history_needs_no_fold(history, TARGET, [])

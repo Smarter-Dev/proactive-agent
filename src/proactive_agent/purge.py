@@ -143,14 +143,40 @@ def _unescaped(match: re.Match) -> str:
     return _JSON_SHORT_ESCAPES.get(short, short)
 
 
-def _searched_texts(value) -> list[str]:
-    """Every string in ``value`` to search for the user, and each one that
-    holds JSON escapes decoded too: tool arguments and results are stored as
-    JSON text, where ``Zo\\u00eb`` or the ``n`` of ``\\nKai`` hides a name."""
-    leaves = string_leaves(value)
-    return leaves + [
-        _JSON_ESCAPE.sub(_unescaped, leaf) for leaf in leaves if "\\" in leaf
-    ]
+def _keys_and_numbers(value) -> list[str]:
+    """Every object key and whole number inside a JSON-like value, as text."""
+    if isinstance(value, dict):
+        found = [str(key) for key in value]
+        return found + [t for item in value.values() for t in _keys_and_numbers(item)]
+    if isinstance(value, list | tuple):
+        return [t for item in value for t in _keys_and_numbers(item)]
+    if type(value) is int and 0 < value < 2**64:
+        return [str(value)]
+    return []
+
+
+def _searched_texts(history: list[dict]) -> list[str]:
+    """Every string in ``history`` to search for the user.
+
+    Structured tool arguments, results and retry errors add their keys and
+    whole numbers. A string that holds JSON escapes is searched decoded too,
+    once per level: tools store JSON text, where ``Zo\\u00eb`` or the ``n``
+    of ``\\nKai`` hides a name.
+    """
+    texts = string_leaves(history)
+    for message in history:
+        for part in message.get("parts", ()):
+            texts += _keys_and_numbers(part.get("args"))
+            texts += _keys_and_numbers(part.get("content"))
+    decoded = []
+    for text in texts:
+        while "\\" in text:
+            plain = _JSON_ESCAPE.sub(_unescaped, text)
+            if plain == text:
+                break
+            decoded.append(plain)
+            text = plain
+    return texts + decoded
 
 
 def history_needs_no_fold(history: list[dict], user_id: str, names: list[str]) -> bool:
