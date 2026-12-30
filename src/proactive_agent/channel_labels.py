@@ -18,8 +18,9 @@ seen with it. Both facts are remembered (cleared_names), so a rename, a
 deleted channel, a failed lookup or a spent limit changes nothing already
 cleared. A name never cleared (no owner known, never seen, a channel Discord
 could not be asked about) is replaced by the channel's id. A notification
-header that names its channel only by name keeps it when the guild's channel
-list holds or held it, and gets UNCHECKED_CHANNEL_NAME otherwise.
+header that names its channel only by name gives nothing to remember it by:
+it keeps the name only while the guild's channel list holds it now, and gets
+UNCHECKED_CHANNEL_NAME otherwise.
 
 Queued notifications show a name only while any member has no rule or it is
 the channel's current name and may be shown (ChannelNameCheck). Idle and
@@ -38,6 +39,7 @@ from dataclasses import dataclass
 
 from proactive_agent.cleared_names import THREAD_CHANNEL_TYPES, ClearedNames
 from proactive_agent.discord import DiscordRESTError
+from proactive_agent.optout_gate import scrub_blocked_ids
 from proactive_agent.saved_text import NOTIFICATION_HEADER
 
 logger = logging.getLogger(__name__)
@@ -339,9 +341,9 @@ class SavedNames:
             if label.channel_id is not None
         )
         names = {label.name for label in labels if label.channel_id is None}
-        return ShownChannels(
-            await self._shown_pairs(list(pairs)), await self._shown_names(names)
-        )
+        # First: one list read must not lose out to the lookups by id.
+        shown_names = await self._shown_names(names)
+        return ShownChannels(await self._shown_pairs(list(pairs)), shown_names)
 
     async def _shown_pairs(
         self, pairs: list[tuple[str, str]]
@@ -387,23 +389,25 @@ class SavedNames:
         return bool(channels)
 
     async def _shown_names(self, names: set[str]) -> frozenset[str]:
-        shown = await self._cleared.listed(sorted(names))
-        if names <= shown or self._lookups_left < 1:
-            return frozenset(shown)
+        """Those names the guild's channel list holds now (never a thread's).
+        Nothing is remembered: a former channel name may since be a thread's
+        title."""
+        if not names or self._lookups_left < 1:
+            return frozenset()
         self._lookups_left -= 1
         try:
             listing = await self._discord.guild_channels(self._guild_id)
         except DiscordRESTError as error:
             logger.warning("channel list read failed status=%s", error.status_code)
-            return frozenset(shown)
+            return frozenset()
         listed = {
             channel["name"]
             for channel in listing
             if isinstance(channel.get("name"), str)
             and channel.get("type") not in THREAD_CHANNEL_TYPES
         }
-        await self._cleared.record_listed(sorted(listed))
-        return frozenset(shown | (names & listed))
+        listed |= {scrub_blocked_ids(name, self._blocked_users) for name in listed}
+        return frozenset(names & listed)
 
 
 async def withhold_unshown_channel_names(

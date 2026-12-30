@@ -9,9 +9,11 @@ import httpx
 import pytest
 from embedded_sample import stored_history
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
+from redis.exceptions import ConnectionError as RedisConnectionError
 from selective_fixture import (
     CHANNEL,
     GUILD,
+    KAI,
     NIA,
     discord_records,
     mention_envelope,
@@ -19,7 +21,7 @@ from selective_fixture import (
 from worker_harness import Guild, WorkerDiscord
 
 from proactive_agent.cleared_names import ClearedNames
-from proactive_agent.keys import legacy_history_key
+from proactive_agent.keys import cleared_names_key, legacy_history_key
 
 FORUM = "555555555555555555"
 UNRELATED = "333333333333333333"
@@ -209,3 +211,135 @@ async def test_a_name_never_seen_is_hidden_only_under_a_rule(channels, listing):
 
     assert (header(OTHER, "alpha") in json.dumps(before)) == (not listing)
     assert after[: len(before)] == before
+
+
+async def wake_often(guild: Guild, wakes: int = 5) -> list[dict]:
+    """The history after that many wakes of one worker, each of which left
+    what was saved before it as it was."""
+    worker = await guild.worker()
+    history: list[dict] = []
+    for _ in range(wakes):
+        await worker.wake(mention_envelope())
+        after = saved(guild)
+        assert after[: len(history)] == history
+        history = after
+    await worker.stop()
+    return history
+
+
+FORUM_ROW = {"id": FORUM, "name": "help", "type": 15, "guild_id": GUILD}
+
+
+def kais_post(name: str) -> dict:
+    return {**post_by_nia(CHANNEL, name), "owner_id": KAI}
+
+
+@pytest.mark.parametrize(
+    "channel",
+    [text_channel(CHANNEL, f"ticket-{NIA}"), kais_post(f"About {NIA}")],
+    ids=["channel", "post"],
+)
+async def test_a_name_holding_an_opted_out_id_is_told_once(channel):
+    listed = [channel] if channel["type"] == 0 else [FORUM_ROW]
+    guild = Guild(discord_records(), channel=channel, listed_channels=listed)
+    await guild.set_list(user_ids=[NIA])
+
+    text = json.dumps(await wake_often(guild))
+
+    assert NIA not in text
+    assert "[blocked user]" in text
+    assert text.count(f"(channel_id={CHANNEL})") == 1
+
+
+async def test_a_name_recorded_before_its_member_opted_out_is_then_stable():
+    channel = text_channel(CHANNEL, f"ticket-{NIA}")
+    guild = Guild(discord_records(), channel=channel)
+    await wake_often(guild, 1)
+    await guild.set_list(user_ids=[NIA])
+    channel["name"] = "moved-on"
+
+    history = await wake_often(guild)
+
+    assert "ticket-[blocked user]" in json.dumps(history)
+
+
+@pytest.mark.parametrize("title", ["a (channel_id=1) b", "a, whose posts b"])
+@pytest.mark.parametrize("listing", RULES.values(), ids=RULES)
+async def test_a_title_like_the_lines_ending_is_told_once(title, listing):
+    guild = Guild(
+        discord_records(), channel=kais_post(title), listed_channels=[FORUM_ROW]
+    )
+    await guild.set_list(**listing)
+
+    text = json.dumps(await wake_often(guild))
+
+    assert text.count(f"(channel_id={CHANNEL})") == 1
+
+
+async def test_a_purged_owner_is_not_stored_again_by_later_wakes():
+    post = post_by_nia(CHANNEL, "Nia's title")
+    guild = Guild(discord_records(), channel=post, listed_channels=[FORUM_ROW])
+    await wake_often(guild, 1)
+    key = cleared_names_key(GUILD)
+    assert await guild.redis.hget(key, f"owner:{CHANNEL}") == NIA.encode()
+    await guild.set_list(user_ids=[NIA])
+    await ClearedNames(guild.redis, GUILD).forget_member(NIA)
+
+    history = await wake_often(guild)
+
+    assert await guild.redis.hget(key, f"owner:{CHANNEL}") is None
+    assert "Nia's title" not in json.dumps(history)
+
+
+async def test_a_purge_takes_the_id_out_of_remembered_names():
+    redis = Guild().redis
+    cleared = ClearedNames(redis, GUILD)
+    await cleared.record([text_channel(OTHER, f"ticket-{NIA}")])
+
+    await cleared.forget_member(NIA)
+
+    assert await redis.hkeys(cleared_names_key(GUILD)) == [
+        f"name:{OTHER}:ticket-[blocked user]".encode()
+    ]
+
+
+@pytest.mark.parametrize("listing", RULES.values(), ids=RULES)
+async def test_a_header_by_name_alone_needs_a_current_channel_name_under_a_rule(
+    listing,
+):
+    channel = text_channel(CHANNEL, "general")
+    guild = Guild(discord_records(), channel=channel)
+    header_line = "[#general] [2026-12-18T10:00:00Z, mode_change] Mode changed."
+    history = [ModelRequest(parts=[UserPromptPart(header_line)])]
+    await guild.redis.set(
+        legacy_history_key(GUILD), ModelMessagesTypeAdapter.dump_json(history)
+    )
+    await guild.set_list(**listing)
+    await wake_often(guild, 1)
+    assert "[#general] [2026-12-18T10:00:00Z" in stored_history(guild)
+
+    channel["name"] = "lounge"
+    worker = await guild.worker()
+    await worker.wake(mention_envelope())
+    await worker.stop()
+
+    kept = "[#general] [2026-12-18T10:00:00Z" in stored_history(guild)
+    assert kept == (not listing)
+
+
+async def test_a_failed_write_of_cleared_names_does_not_fail_the_wake(monkeypatch):
+    guild = Guild(discord_records())
+    await guild.set_list(user_ids=[UNRELATED])
+    write = guild.redis.hset
+
+    async def failing(name, *args, **kwargs):
+        if name == cleared_names_key(GUILD):
+            raise RedisConnectionError("down")
+        return await write(name, *args, **kwargs)
+
+    monkeypatch.setattr(guild.redis, "hset", failing)
+
+    history = await wake_often(guild, 3)
+
+    assert "#general" in json.dumps(history)
+    assert not await guild.redis.exists(cleared_names_key(GUILD))

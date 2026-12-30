@@ -465,7 +465,7 @@ class GuildRuntime:
 
     @property
     def cleared_names(self) -> ClearedNames:
-        return ClearedNames(self.redis, self.guild_id)
+        return ClearedNames(self.redis, self.guild_id, self.blocked_users)
 
     async def process(self, batch: WakeBatch) -> ActivationResult:
         scheduled = batch.scheduled
@@ -619,7 +619,7 @@ class GuildRuntime:
 
         whole_preamble = preamble(current.whole(), self.recipe_block, self.memory_block)
         changes_preamble = preamble(
-            current.changes(told_so_far),
+            current.changes(told_so_far, scrub),
             recipe_changes(self.recipe_listing, told_so_far, scrub),
             memory_changes(self.memory_block, told_so_far),
         )

@@ -55,8 +55,11 @@ CHANNEL_LINE = re.compile(
 )
 POST_KINDS = frozenset({"post:", "new post:"})
 POST_NAME = re.compile(r"^- (?:new )?post: (.*) \(channel_id=\d+\)$")
+# A title may hold either line's ending, so each is matched at the end.
 ROW_NAME = re.compile(
-    r"^- (?:new )?(channel|forum) (#.*?)(?:, whose posts| \(channel_id=)"
+    r"^- (?:new )?(?:(?P<channel>channel) (?P<name>#.*)|"
+    r"(?P<forum>forum) (?P<forum_name>#.*), whose posts are each a channel of "
+    r"yours, sharing these watch instructions) \(channel_id=\d+\)$"
 )
 RECIPE_CHANGE = re.compile(r"^- (new|edited|gone \(switched off or deleted\)): (.*)$")
 MORE_RECIPES = "- …and "
@@ -96,11 +99,20 @@ def _title(kind: str, channel_id: str, label: str) -> str | None:
     return None if named is None else named.name
 
 
-def _renamed(kind: str, channel_id: str, label: str, told_label: str) -> list[str]:
+def _renamed(
+    kind: str,
+    channel_id: str,
+    label: str,
+    told_label: str,
+    scrub: Callable[[str], str],
+) -> list[str]:
     """The channel's line again when it has a name the agent was not told.
-    Its old lines stay as they are, so this is how it learns the new one."""
+    Its old lines stay as they are, so this is how it learns the new one.
+    The names are compared as ``scrub`` leaves them, as the history holds
+    them."""
+    label = scrub(_one_line(label))
     title = _title(kind, channel_id, label)
-    if title is None or title == _title(kind, channel_id, told_label):
+    if title is None or title == _title(kind, channel_id, scrub(told_label)):
         return []
     return channel_entry(kind, channel_id, label)[:1]
 
@@ -166,7 +178,7 @@ class Channels:
         """The YOUR CHANNELS block."""
         return "\n".join([CHANNEL_LIST_INTRO, *self.lines()])
 
-    def changes(self, told: Told) -> str:
+    def changes(self, told: Told, scrub: Callable[[str], str] = str) -> str:
         """The CHANNEL CHANGES block; empty when nothing changed."""
         lines: list[str] = []
         for channel_id, name in self.channels.items():
@@ -192,10 +204,10 @@ class Channels:
                 now = self.forums[channel_id].get("name") or channel_id
             else:
                 continue
-            lines += _renamed(kind, channel_id, now, name.removeprefix("#"))
+            lines += _renamed(kind, channel_id, now, name.removeprefix("#"), scrub)
         for post_id, label in self.posts.items():
             if post_id in told.posts:
-                lines += _renamed("post", post_id, label, told.posts[post_id])
+                lines += _renamed("post", post_id, label, told.posts[post_id], scrub)
         for channel_id, (kind, name) in told.rows.items():
             if channel_id in self.channels or channel_id in self.forums:
                 continue
@@ -325,7 +337,10 @@ def _tell_channel(state: Told, line: str) -> None:
         named = POST_NAME.match(line)
         state.posts[channel_id] = named[1] if named else ""
     elif named := ROW_NAME.match(line):
-        state.rows[channel_id] = (named[1], named[2])
+        state.rows[channel_id] = (
+            named["channel"] or named["forum"],
+            named["name"] or named["forum_name"],
+        )
 
 
 def whole_head_sent(messages: Iterable[ModelMessage]) -> bool:
