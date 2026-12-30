@@ -6,7 +6,8 @@ module is the one place the writers share:
 
 - the ``remember`` tool refuses a note that names a blocked user's id;
 - every history write blanks blocked authors' transcript lines and scrubs
-  their ids from user-prompt and tool-return text;
+  their ids from user-prompt and tool-return text, tool-call arguments and
+  retry text;
 - the memory block is scrubbed before it is rendered into the prompt.
 
 ``blocked_users`` is anything with ``is_blocked(user_id, message_id=None)``;
@@ -15,6 +16,7 @@ None blocks nobody (tests/evals).
 
 from __future__ import annotations
 
+import json
 import re
 
 from proactive_agent.agent import MEMBER_LINE_PREFIX
@@ -233,6 +235,44 @@ def _scrub_content(content, blocked_users):
     return content
 
 
+def _scrubbed_value(value, blocked_users):
+    """A JSON value with every string in it, keys included, checked like an
+    unledgered tool result, and a blocked user's numeric id replaced."""
+    if isinstance(value, str):
+        return _scrub_unledgered_text(value, blocked_users)
+    if isinstance(value, dict):
+        return {
+            scrub_blocked_ids(key, blocked_users): _scrubbed_value(item, blocked_users)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_scrubbed_value(item, blocked_users) for item in value]
+    if type(value) is int and _blocked(blocked_users, value):
+        return "[blocked user]"
+    return value
+
+
+def _scrubbed_args(args, blocked_users):
+    """A tool call's arguments, scrubbed; ``args`` itself when nothing matched.
+
+    An object stays an object. A JSON string is checked decoded, so no escape
+    hides a line, and re-encoded only when something matched. A string that
+    is not JSON is checked as the text it is.
+    """
+    decoded = args
+    if isinstance(args, str):
+        try:
+            decoded = json.loads(args)
+        except json.JSONDecodeError:
+            decoded = args
+    scrubbed = _scrubbed_value(decoded, blocked_users)
+    if scrubbed == decoded:
+        return args
+    if isinstance(args, str) and decoded is not args:
+        return json.dumps(scrubbed, ensure_ascii=False)
+    return scrubbed
+
+
 def scrub_history(history: list[dict], blocked_users) -> list[dict]:
     """A copy of a serialized pydantic-ai history checked against the list.
 
@@ -240,8 +280,10 @@ def scrub_history(history: list[dict], blocked_users) -> list[dict]:
     or a brief's on its model request) is filtered message by message and
     its ledger updated to match. An unledgered summary tool's result is
     withheld whole while any rule applies. Any other user-prompt or
-    tool-return string content goes through blank_blocked_lines. Everything else is kept as
-    is. The input is not mutated.
+    tool-return string content goes through blank_blocked_lines. So does
+    every string in a tool call's arguments and in a retry prompt. Everything
+    else is kept as is. The input is not mutated, and scrubbing a scrubbed
+    history changes nothing.
     """
     if blocked_users is None:
         return history
@@ -290,10 +332,18 @@ def _scrub_message(message: dict, blocked_users) -> dict:
     brief_index = ledger_part_index(request_metadata)
     new_parts = []
     for index, part in enumerate(parts):
-        if not isinstance(part, dict) or part.get("part_kind") not in (
-            "user-prompt",
-            "tool-return",
-        ):
+        kind = part.get("part_kind") if isinstance(part, dict) else None
+        if kind == "tool-call":
+            args = _scrubbed_args(part.get("args"), blocked_users)
+            new_parts.append(
+                part if args is part.get("args") else {**part, "args": args}
+            )
+            continue
+        if kind == "retry-prompt":
+            content = _scrubbed_value(part.get("content"), blocked_users)
+            new_parts.append({**part, "content": content})
+            continue
+        if kind not in ("user-prompt", "tool-return"):
             new_parts.append(part)
             continue
         if index == brief_index:

@@ -125,6 +125,34 @@ _SKIM_LINE_PREFIX = re.compile(
 )
 
 
+_JSON_ESCAPE = re.compile(
+    r"\\u([dD][89abAB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})"
+    r"|\\u([0-9a-fA-F]{4})"
+    r"""|\\(["\\/bfnrt])"""
+)
+_JSON_SHORT_ESCAPES = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+
+
+def _unescaped(match: re.Match) -> str:
+    high, low, code, short = match.groups()
+    if high:
+        pair = (int(high, 16) - 0xD800) * 0x400 + int(low, 16) - 0xDC00
+        return chr(0x10000 + pair)
+    if code:
+        return chr(int(code, 16))
+    return _JSON_SHORT_ESCAPES.get(short, short)
+
+
+def _searched_texts(value) -> list[str]:
+    """Every string in ``value`` to search for the user, and each one that
+    holds JSON escapes decoded too: tool arguments and results are stored as
+    JSON text, where ``Zo\\u00eb`` or the ``n`` of ``\\nKai`` hides a name."""
+    leaves = string_leaves(value)
+    return leaves + [
+        _JSON_ESCAPE.sub(_unescaped, leaf) for leaf in leaves if "\\" in leaf
+    ]
+
+
 def history_needs_no_fold(history: list[dict], user_id: str, names: list[str]) -> bool:
     """True only if folding could not remove anything about the user.
 
@@ -142,7 +170,7 @@ def history_needs_no_fold(history: list[dict], user_id: str, names: list[str]) -
     """
     # Searched over the decoded strings, never the JSON text: escaping would
     # hide a name holding a quote, backslash, tab or newline.
-    for leaf in string_leaves(history):
+    for leaf in _searched_texts(history):
         if user_id in leaf or name_hits(leaf, names):
             return False
     for message in history:
@@ -1111,7 +1139,7 @@ class PrivacyPurgeConsumer:
             serialized = json.loads(ModelMessagesTypeAdapter.dump_json(purged))
         # Belt and braces over the note validator: nothing written may hold
         # the id, whichever summarizer produced it.
-        if any(command.user_id in leaf for leaf in string_leaves(serialized)):
+        if any(command.user_id in leaf for leaf in _searched_texts(serialized)):
             raise PurgeFailed("purged history still held the user id")
         if fence.lost:
             raise PurgeFailed("fence lost before the history write")
