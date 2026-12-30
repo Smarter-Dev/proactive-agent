@@ -365,9 +365,7 @@ async def read_raw(
             raise _no_audio_video()
         if data.startswith(b"%PDF-") or content_type == "application/pdf":
             return await _pdf(data)
-        image = await asyncio.to_thread(
-            _image, data, limit or picture_limit(None)
-        )
+        image = await asyncio.to_thread(_image, data, limit or picture_limit(None))
         if image is not None:
             return image
         if content_type.startswith("image/") and content_type != "image/svg+xml":
