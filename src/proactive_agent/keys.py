@@ -91,6 +91,12 @@ def history_meta_key(guild_id: str) -> str:
     return f"{KEY_PREFIX}:{guild_tag(guild_id)}:history-meta"
 
 
+def cleared_names_key(guild_id: str) -> str:
+    """Hash of what the guild's saved channel names were cleared by
+    (cleared_names)."""
+    return f"{KEY_PREFIX}:{guild_tag(guild_id)}:cleared-names"
+
+
 def legacy_history_key(guild_id: str) -> str:
     return f"{LEGACY_HISTORY_PREFIX}:{guild_id}"
 

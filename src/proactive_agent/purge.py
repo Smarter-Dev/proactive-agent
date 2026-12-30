@@ -42,6 +42,7 @@ from proactive_agent.agent import (
     string_leaves,
     unchecked_names,
 )
+from proactive_agent.cleared_names import ClearedNames
 from proactive_agent.contracts import PurgeCommand
 from proactive_agent.environment import InstructionStore
 from proactive_agent.errors import exception_type_name
@@ -1011,6 +1012,7 @@ class PrivacyPurgeConsumer:
         if dead:
             stores.append(STORE_DEAD_LETTERS)
             details.append(f"dead_letters_dropped={dead}")
+        await ClearedNames(self._redis, guild_id).forget_member(command.user_id)
         taken = self._writer.discard(guild_id)
         try:
             history_detail, wrote = await self._purge_history(

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 
+import fakeredis.aioredis
 import pytest
 from selective_fixture import (
     CHANNEL,
@@ -29,6 +30,7 @@ from proactive_agent.channel_labels import (
     channel_names_withheld,
     withhold_unshown_channel_names,
 )
+from proactive_agent.cleared_names import ClearedNames
 from proactive_agent.discord import DiscordRESTError
 from proactive_agent.notification_privacy import (
     check_notifications,
@@ -150,6 +152,10 @@ def tool_result(tool_name: str, *lines: str) -> list[dict]:
     ]
 
 
+def cleared_names() -> ClearedNames:
+    return ClearedNames(fakeredis.aioredis.FakeRedis(), GUILD)
+
+
 def content(history: list[dict]) -> str:
     return history[0]["parts"][0]["content"]
 
@@ -157,7 +163,7 @@ def content(history: list[dict]) -> str:
 async def withheld(history, discord, **listing) -> list[dict]:
     blocked, _ = await privacy_list(**listing)
     return await withhold_unshown_channel_names(
-        history, discord, blocked, guild_id=GUILD
+        history, discord, blocked, guild_id=GUILD, cleared=cleared_names()
     )
 
 
@@ -307,7 +313,12 @@ async def test_names_past_the_wakes_lookups_become_the_id():
     line, hidden = NAMING_LINES["channel"]
 
     after = await withhold_unshown_channel_names(
-        brief(line), discord, blocked, guild_id=GUILD, max_lookups=0
+        brief(line),
+        discord,
+        blocked,
+        guild_id=GUILD,
+        cleared=cleared_names(),
+        max_lookups=0,
     )
 
     assert content(after) == hidden
@@ -324,6 +335,7 @@ async def test_a_channel_read_this_wake_is_not_asked_again():
         discord,
         blocked,
         guild_id=GUILD,
+        cleared=cleared_names(),
         known_channels={CHANNEL: NIAS_POST},
     )
 
@@ -378,15 +390,14 @@ async def test_a_listed_thread_does_not_vouch_for_its_title():
 # -- what is touched ---------------------------------------------------------
 
 
-@pytest.mark.parametrize("line, hidden", NAMING_LINES.values(), ids=NAMING_LINES)
-async def test_without_rules_a_stale_name_becomes_the_id(line, hidden):
-    """A name the channel no longer has is replaced even while nobody has
-    a rule: the channel is now a text channel named general."""
+@pytest.mark.parametrize("line, _", NAMING_LINES.values(), ids=NAMING_LINES)
+async def test_without_rules_a_stale_name_stays_and_nothing_is_asked(line, _):
     discord = ChannelsDiscord({CHANNEL: GENERAL})
 
     after = await withheld(brief(line), discord)
 
-    assert content(after) == hidden
+    assert after == brief(line)
+    assert discord.requests == []
 
 
 async def test_without_rules_a_threads_current_title_stays():
@@ -398,21 +409,23 @@ async def test_without_rules_a_threads_current_title_stays():
     assert after == history
 
 
-async def test_without_rules_an_unlisted_name_only_header_is_unchecked():
+async def test_without_rules_an_unlisted_name_only_header_stays():
     discord = ChannelsDiscord({})
+    history = brief(f"[#{TITLE}] [2026-10-03T12:00:00+00:00, mention] ")
 
-    after = await withheld(
-        brief(f"[#{TITLE}] [2026-10-03T12:00:00+00:00, mention] "), discord
-    )
+    after = await withheld(history, discord)
 
-    assert content(after).startswith(f"[#{UNCHECKED_CHANNEL_NAME}]")
+    assert after == history
+    assert discord.requests == []
 
 
 async def test_without_a_loaded_list_nothing_is_asked_or_changed():
     discord = ChannelsDiscord({})
     history = brief(NAMING_LINES["channel"][0])
 
-    after = await withhold_unshown_channel_names(history, discord, None, guild_id=GUILD)
+    after = await withhold_unshown_channel_names(
+        history, discord, None, guild_id=GUILD, cleared=cleared_names()
+    )
 
     assert after is history
     assert discord.requests == []

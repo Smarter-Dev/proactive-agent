@@ -363,14 +363,16 @@ async def idle_summary_input(guild: Guild, sweep_at: float, expected: str) -> st
     [(IDLE_WINDOW, "folded"), (AGE_FOLD_AT, "folded (aged)")],
     ids=["idle", "aged"],
 )
-async def test_a_saved_stale_label_reads_as_the_channels_current_label(
+async def test_a_saved_stale_label_changes_only_under_a_rule(
     listing, list_form, delay, expected, monkeypatch
 ):
     """The bot saved ola's title as the label of a channel that is now a
     text channel named general. Imported, saved, reloaded and summarized
-    when idle, under ola's opt-out or no rule at all, the brief's watch
-    heading and the list_channels line name the channel by its current name
-    or id; kai's mention and no-ping reply, and every other message, stay."""
+    when idle: under ola's opt-out the brief's watch heading and the
+    list_channels line name the channel by its current name or id, as the
+    title was never seen as its name; with no rule at all the saved history
+    keeps them as saved. Kai's mention and no-ping reply, and every other
+    message, stay."""
     guild = Guild(discord_records())
 
     # Anchor both the replay writes and the sweep to the fixture. Otherwise
@@ -386,4 +388,11 @@ async def test_a_saved_stale_label_reads_as_the_channels_current_label(
         guild, saved_at + delay.total_seconds() + 1, expected
     )
 
-    assert_labels_current_and_every_message_kept([*model_inputs, stored, summary_input])
+    texts = [*model_inputs, stored, summary_input]
+    if listing:
+        assert_labels_current_and_every_message_kept(texts)
+    else:
+        saved_label = f"{OLAS_TITLE} (thread in #general)"
+        for text in texts:
+            assert contains(text, current_heading(saved_label))
+        assert holds(stored, current_list_line(saved_label))
