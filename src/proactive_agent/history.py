@@ -84,6 +84,11 @@ end
 return 0
 """
 
+# The web API refuses a saved history over this many bytes (Skrift's request
+# body cap), the envelope around the history included.
+SAVE_CAP = 11_534_336
+_SAVE_ENVELOPE = 1_000
+
 # A purged history is written this many revisions above both stores, so a
 # writer still holding the pre-purge v1 copy can never reach the purged
 # Postgres revision: its flushes get 409 and Postgres wins (see flush).
@@ -127,6 +132,11 @@ def canonical_history(history: list[dict]) -> bytes:
         separators=(",", ":"),
         sort_keys=True,
     ).encode()
+
+
+def over_save_cap(history: list[dict]) -> bool:
+    """Whether the web API would refuse to save ``history``."""
+    return len(canonical_history(history)) > SAVE_CAP - _SAVE_ENVELOPE
 
 
 def history_checksum(history: list[dict]) -> str:
@@ -599,6 +609,17 @@ class DebouncedHistoryWriter:
         self._dirty: dict[str, HistorySnapshot] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._closed = False
+        self._refused_as_too_large: set[str] = set()
+
+    def was_refused_as_too_large(self, guild_id: str) -> bool:
+        """As ``take_refused_as_too_large``, leaving it for the next wake."""
+        return guild_id in self._refused_as_too_large
+
+    def take_refused_as_too_large(self, guild_id: str) -> bool:
+        """Whether a save was refused as too large since this was last asked."""
+        refused = guild_id in self._refused_as_too_large
+        self._refused_as_too_large.discard(guild_id)
+        return refused
 
     async def save(
         self,
@@ -703,6 +724,7 @@ class DebouncedHistoryWriter:
                     continue
                 raise
             break
+        self._refused_as_too_large.discard(guild_id)
         try:
             await self._repository.write_purged(snapshot)
             cached = True
@@ -751,6 +773,21 @@ class DebouncedHistoryWriter:
                         snapshot.revision,
                     )
                     await self._postgres_wins(guild_id)
+                    latest = self._dirty.get(guild_id)
+                    if latest is not None and latest.revision == snapshot.revision:
+                        self._dirty.pop(guild_id, None)
+                    continue
+                if getattr(error, "status_code", None) == 413:
+                    # The same body can never be accepted. v1 keeps it, the
+                    # next wake folds, and that save is tried as usual.
+                    logger.error(
+                        "proactive history too large to save guild=%s "
+                        "revision=%d bytes=%d",
+                        guild_id,
+                        snapshot.revision,
+                        len(canonical_history(snapshot.history)),
+                    )
+                    self._refused_as_too_large.add(guild_id)
                     latest = self._dirty.get(guild_id)
                     if latest is not None and latest.revision == snapshot.revision:
                         self._dirty.pop(guild_id, None)

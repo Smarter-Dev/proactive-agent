@@ -244,6 +244,11 @@ def _scrub_content(content, blocked_users):
     return content
 
 
+def scrub_text(text: str, blocked_users) -> str:
+    """A text saved without a ledger as the history scrub leaves it."""
+    return _scrub_unledgered_text(text, blocked_users)
+
+
 def _scrubbed_value(value, blocked_users):
     """A JSON value with blocked users taken out of every string in it, keys
     included, and a blocked user's numeric id replaced.
@@ -291,7 +296,8 @@ def scrub_history(history: list[dict], blocked_users) -> list[dict]:
 
     A part with a ``message_privacy`` ledger (a tool return's own metadata,
     or a brief's on its model request) is filtered message by message and
-    its ledger updated to match. An unledgered summary tool's result is
+    its ledger updated to match; a picture's ledger covers its bytes, so a
+    hidden one takes the whole result, picture included. An unledgered summary tool's result is
     withheld whole while any rule applies. Any other user-prompt or
     tool-return string content goes through blank_blocked_lines. Strings in a
     tool call's arguments and in a retry prompt lose hidden members' lines
@@ -370,6 +376,11 @@ def _scrub_message(message: dict, blocked_users) -> dict:
                 continue
             request_metadata = _without_ledger(request_metadata)
         if part.get("part_kind") == "tool-return":
+            if _holds_picture(part.get("content")):
+                segments = ledger_from_metadata(part.get("metadata"))
+                if segments is not None:
+                    new_parts.append(_checked_picture(part, segments, blocked_users))
+                    continue
             kept = _filtered_by_ledger(part, part.get("metadata"), blocked_users)
             if kept is not None:
                 new_parts.append(
@@ -392,6 +403,64 @@ def _scrub_message(message: dict, blocked_users) -> dict:
     if "metadata" in message:
         scrubbed["metadata"] = request_metadata
     return scrubbed
+
+
+def _holds_picture(content: object) -> bool:
+    return isinstance(content, list) and any(
+        isinstance(item, dict) and item.get("kind") == "binary" for item in content
+    )
+
+
+def _checked_picture(
+    part: dict, segments: tuple[TextSegment, ...], blocked_users
+) -> dict:
+    """A ledgered picture result: withheld whole if the list hides any of it."""
+    if any(segment_hidden(blocked_users, segment) for segment in segments):
+        return _withheld(part)
+    return {
+        **part,
+        "content": [
+            scrub_blocked_ids(item, blocked_users) if isinstance(item, str) else item
+            for item in part["content"]
+        ],
+    }
+
+
+def _withheld(part: dict) -> dict:
+    """The part with its content, and the members its ledger names, removed."""
+    return {
+        **part,
+        "content": BLOCKED_LINE,
+        "metadata": {**part["metadata"], **LedgeredText.plain(BLOCKED_LINE).metadata()},
+    }
+
+
+def without_members_files(history: list[dict], user_id: str) -> list[dict]:
+    """The history without what ``web_read`` took from ``user_id``'s messages,
+    or from messages nobody checked, its link included. A purge runs this
+    before its fold: a picture cannot be searched or be told apart by the
+    model rewriting the memory."""
+
+    def theirs(part: object) -> bool:
+        if not isinstance(part, dict) or part.get("tool_name") != "web_read":
+            return False
+        return part.get("part_kind") == "tool-return" and any(
+            segment.unverified
+            or any(facts.author_id == user_id for facts in segment.messages)
+            for segment in ledger_from_metadata(part.get("metadata")) or ()
+        )
+
+    cleaned = [
+        {
+            **message,
+            "parts": [
+                _withheld(part) if theirs(part) else part
+                for part in message.get("parts") or ()
+            ],
+        }
+        for message in history
+    ]
+    return _without_hidden_reads_args(history, cleaned)
 
 
 def _scrubbed_unledgered_content(part: dict, blocked_users):

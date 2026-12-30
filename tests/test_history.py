@@ -11,6 +11,7 @@ from proactive_agent.history import (
     DebouncedHistoryWriter,
     GuildHistoryRepository,
     build_snapshot,
+    canonical_history,
 )
 from proactive_agent.keys import history_key, legacy_history_key, purge_epoch_key
 
@@ -280,3 +281,39 @@ async def test_a_failed_flush_logs_no_history_text(redis_client, caplog):
     assert "proactive history flush failed guild=111" in caplog.text
     assert "RuntimeError" in caplog.text
     assert "what someone said" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_save_refused_as_too_large_is_not_retried_and_later_ones_go(
+    redis_client, caplog
+):
+    class Capped(FakeAPI):
+        async def put_history(self, snapshot):
+            if len(canonical_history(snapshot.history)) > 100:
+                self.attempts.append(snapshot)
+                raise ApplicationAPIError(413, "too large")
+            await super().put_history(snapshot)
+
+    api = Capped()
+    repository = GuildHistoryRepository(redis_client, api)
+    writer = DebouncedHistoryWriter(
+        repository, api, debounce_seconds=0.01, retry_base_seconds=0.001
+    )
+    large = [{"raw": "x" * 200}]
+
+    refused = await writer.save(guild_id="111", history=large, previous_revision=0)
+    await asyncio.sleep(0.05)
+
+    assert [snapshot.revision for snapshot in api.attempts] == [refused.revision]
+    assert f"bytes={len(canonical_history(large))}" in caplog.text
+    assert (await repository.load("111")).history == large
+    assert writer.take_refused_as_too_large("111")
+    assert not writer.take_refused_as_too_large("111")
+
+    small = await writer.save(
+        guild_id="111", history=[{"note": "n"}], previous_revision=refused.revision
+    )
+    await asyncio.sleep(0.05)
+
+    assert [snapshot.revision for snapshot in api.puts] == [small.revision]
+    await writer.close(timeout=1)

@@ -8,7 +8,6 @@ import asyncio
 import gzip
 import json
 import logging
-import time
 import zlib
 
 import httpcore
@@ -21,6 +20,7 @@ from test_attachments import (
     Discord,
     Rules,
     Wake,
+    answered,
     cat,
     pdf,
     picture,
@@ -192,7 +192,7 @@ async def test_a_redirect_inward_is_refused(web, raw, path):
     wake = await Wake({"url": web.url(path), "raw": raw}).run()
 
     (answer,) = wake.returns()
-    assert answer.content["error"] == "blocked_address"
+    assert answered(answer)["error"] == "blocked_address"
     assert web.requests == [("files.test", path)]
 
 
@@ -266,7 +266,7 @@ async def test_a_blocked_members_file_behind_a_proxy_link_is_not_fetched(web, ur
     wake = await Wake({"url": url, "raw": raw}, rules=Rules(KAI)).run()
 
     (answer,) = wake.returns()
-    assert answer.content["error"] == "attachment_unavailable"
+    assert answered(answer)["error"] == "attachment_unavailable"
     assert web.requests == []
 
 
@@ -298,7 +298,7 @@ async def test_a_redirect_to_a_blocked_members_file_is_not_downloaded(
     wake = await Wake({"url": web.url(path), "raw": raw}, rules=Rules(KAI)).run()
 
     (answer,) = wake.returns()
-    assert answer.content["error"] == "attachment_unavailable"
+    assert answered(answer)["error"] == "attachment_unavailable"
     assert web.requests == [("files.test", path)]
     refusals = [r.getMessage() for r in caplog.records if "refused an" in r.message]
     assert len(refusals) == 1
@@ -316,7 +316,7 @@ async def test_the_page_readers_own_redirect_is_checked(web, monkeypatch):
     for raw in (True, False):
         wake = await Wake({"url": web.url("/page"), "raw": raw}, rules=Rules(KAI)).run()
         (answer,) = wake.returns()
-        assert answer.content["error"] == "attachment_unavailable"
+        assert answered(answer)["error"] == "attachment_unavailable"
 
 
 async def test_a_redirect_to_a_visible_file_is_that_members_read(web):
@@ -351,7 +351,7 @@ async def test_a_file_with_no_message_is_withheld_once_anyone_opts_out(web):
 # -- Saved history ------------------------------------------------------------
 
 
-async def test_history_keeps_links_unsigned(web):
+async def test_history_keeps_links_as_they_were_shown(web):
     web.serve("/p", f"see {SIGNED}) ok".encode(), content_type="text/html")
     discord = Discord([record(cat(SIGNED.replace("https", "http")))])
     web.serve(ATTACHMENT_PATH, picture(), content_type="image/png")
@@ -359,13 +359,12 @@ async def test_history_keeps_links_unsigned(web):
     wake = await Wake({"url": SIGNED.replace("https", "http")}, discord=discord).run()
 
     stored = json.dumps(wake.dumped())
-    assert "hm=" not in stored
-    assert ATTACHMENT_PATH in stored
-    # Opening the bare link again signs it through the message.
+    assert SIGNED.replace("https", "http") in stored
+    # Opening a bare link again signs it through the message.
     assert web_read_sources.discord_attachment(UNSIGNED) == (CHANNEL, ATTACHMENT)
 
 
-async def test_an_unsigned_brief_keeps_its_ledger(web):
+async def test_a_signed_brief_keeps_its_ledger(web):
     brief = LedgeredText.from_parts(
         [
             (
@@ -379,7 +378,7 @@ async def test_an_unsigned_brief_keeps_its_ledger(web):
     await wake.runner.wake(brief, wake.deps)
 
     stored = wake.dumped()
-    assert "hm=" not in json.dumps(stored)
+    assert SIGNED in json.dumps(stored)
     scrubbed = json.dumps(scrub_history(stored, Rules(KAI)))
     assert "cat.png" not in scrubbed
     assert BLOCKED_LINE in scrubbed
@@ -401,7 +400,7 @@ class MentionsOnly(Rules):
 @pytest.mark.parametrize(
     "rules", [MentionsOnly(KAI), Rules("999999999999999999")], ids=["own", "other"]
 )
-async def test_an_unsigned_brief_keeps_what_is_allowed(web, rules):
+async def test_a_signed_brief_keeps_what_is_allowed(web, rules):
     header = "[#general] [12:00 UTC, {}] "
     mention = header.format("mention") + f"kai (username kai, id {KAI}): "
     summary = header.format("watcher") + "people are sharing cats"
@@ -421,16 +420,6 @@ async def test_an_unsigned_brief_keeps_what_is_allowed(web, rules):
     scrubbed = json.dumps(scrub_history(wake.dumped(), rules))
     assert "cat.png" in scrubbed
     assert "people are sharing cats" in scrubbed
-
-
-def test_signatures_are_stripped_from_transcript_lines():
-    line = f"[attachment: a.png, url={SIGNED}] and {SIGNED}"
-
-    assert web_fetch.strip_link_signatures(line) == (
-        f"[attachment: a.png, url={UNSIGNED}] and {UNSIGNED}"
-    )
-    other = "https://example.com/a?hm=1"
-    assert web_fetch.strip_link_signatures(other) == other
 
 
 # -- Size -----------------------------------------------------------------------
@@ -509,7 +498,7 @@ async def test_an_unwalked_link_is_not_given_to_the_reader_under_rules(
     wake = await Wake({"url": web.url("/dead"), "raw": raw}, rules=Rules(KAI)).run()
 
     (answer,) = wake.returns()
-    assert answer.content["error"] == "fetch_failed"
+    assert answered(answer)["error"] == "fetch_failed"
     assert asked == []
 
 
@@ -550,8 +539,9 @@ async def test_the_image_allowance_is_checked_before_downloading(web):
 
     wake = await Wake(*[{"url": web.url("/a.png"), "raw": True}] * (most + 2)).run()
 
-    assert wake.returns()[-1].content["error"] == "raw_limit"
-    assert len(web.requests) == most
+    assert wake.returns()[-1].content["not_raw"]
+    # The two over the budget are each downloaded once, for their summary.
+    assert len(web.requests) == most + 2
 
 
 async def test_a_wake_starts_a_bounded_number_of_raw_downloads(web):
@@ -794,7 +784,7 @@ async def test_an_invisible_character_does_not_get_past_the_block(web, unseen, r
 
     (answer,) = wake.returns()
     # A link with a tab or newline doesn't parse, so it is refused as that.
-    assert answer.content["error"] in ("attachment_unavailable", "unsupported_url")
+    assert answered(answer)["error"] in ("attachment_unavailable", "unsupported_url")
     assert web.connected == []
 
 
@@ -807,7 +797,7 @@ async def test_an_over_long_link_is_refused(web, raw):
     wake = await Wake({"url": url, "raw": raw}).run()
 
     (answer,) = wake.returns()
-    assert answer.content["error"] == "link_too_long"
+    assert answered(answer)["error"] == "link_too_long"
     assert web.connected == []
 
 
@@ -829,7 +819,7 @@ async def test_an_oddly_wrapped_attachment_never_gets_past_the_block(web, url, r
     wake = await Wake({"url": url, "raw": raw}, rules=Rules(KAI)).run()
 
     (answer,) = wake.returns()
-    assert answer.content["error"] == "attachment_unavailable"
+    assert answered(answer)["error"] == "attachment_unavailable"
     assert web.connected == []
 
 
@@ -847,65 +837,3 @@ async def test_an_oddly_wrapped_attachment_never_gets_past_the_block(web, url, r
 async def test_the_page_reader_is_never_sent_an_attachment_link(web, url):
     assert await web_fetch.fetch_via_jina(url) is None
     assert web.connected == []
-
-
-@pytest.mark.parametrize(
-    "written",
-    [
-        f"{HTTP_FILES}/my file.png?ex=f&is=1&hm=abc123",
-        f"{HTTP_FILES}/kai's (final) <v2>.png?hm=abc123",
-        f"{HTTP_FILES}/a b c.txt?ex=f&hm=abc123&",
-        f'{HTTP_FILES}/the "final" one.png?ex=f&hm=abc123',
-        f'{HTTP_FILES}/a"b.png?hm=abc123',
-        f'{HTTP_FILES}/a\\"b.png?hm=abc123',
-    ],
-)
-def test_a_signature_after_a_filename_with_spaces_is_stripped(written):
-    assert (
-        web_fetch.strip_link_signatures(f"see {written}\nand this")
-        == f"see {written.split('?')[0]}\nand this"
-    )
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        f"{HTTP_FILES}/a.png is that it? hm=1 maybe",
-        f"{HTTP_FILES}/a.png and https://example.com/?hm=1",
-        f"{HTTP_FILES}/a.png\nwhy?hm=1",
-    ],
-)
-def test_the_prose_after_a_link_is_left_alone(text):
-    assert web_fetch.strip_link_signatures(text) == text
-
-
-@pytest.mark.parametrize("name", ["a.png", "my file.png", 'the "final" one.png'])
-def test_stripping_a_quoted_link_keeps_encoded_json_whole(name):
-    link = f"{HTTP_FILES}/{name}"
-    written = json.dumps({"text": f'see "{link}?ex=f&hm=abc123"'})
-
-    for encoded in (written, written.replace("&", "\\u0026")):
-        stripped = web_fetch.strip_link_signatures(encoded)
-
-        assert json.loads(stripped) == {"text": f'see "{link}"'}
-
-
-@pytest.mark.parametrize("name", ["a.png", "my file.png"])
-@pytest.mark.parametrize("space", ["\n", "\t", "\r\n"])
-def test_stripping_keeps_the_text_after_a_link_in_encoded_json(name, space):
-    link = f"{HTTP_FILES}/{name}"
-    written = json.dumps({"text": f"{link}?ex=f&hm=abc123{space}Next line"})
-
-    stripped = web_fetch.strip_link_signatures(written)
-
-    assert json.loads(stripped) == {"text": f"{link}{space}Next line"}
-
-
-@pytest.mark.parametrize("query", ["", "hm=1", "a&hm="])
-def test_a_long_run_of_backslashes_is_stripped_quickly(query):
-    text = f"{HTTP_FILES}/a?{query}" + "\\" * 100_000
-
-    started = time.perf_counter()
-    web_fetch.strip_link_signatures(text)
-
-    assert time.perf_counter() - started < 1

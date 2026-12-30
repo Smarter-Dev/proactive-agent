@@ -562,6 +562,9 @@ class GuildRuntime:
         await self._recheck_unledgered_history()
         await self._withhold_unshown_channel_names(fetched_channels)
         self._scrub_runner_history()
+        writer = self.history_writer
+        if writer is not None and writer.take_refused_as_too_large(self.guild_id):
+            self.engine.agent_runner.must_compact = True
         checked_notifications = await self._checked_notifications(
             notifications, fetched_channels
         )

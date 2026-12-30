@@ -26,7 +26,6 @@ from proactive_agent.agent import (
     ToolBudget,
     WakeActions,
     estimated_history_tokens,
-    without_raw_reads,
 )
 from proactive_agent.discord import DiscordREST
 from proactive_agent.environment import ChannelEnvironment, InstructionStore
@@ -46,6 +45,13 @@ ATTACHMENT = "700000000000000008"
 UNSIGNED = f"https://cdn.discordapp.com/attachments/{CHANNEL}/{ATTACHMENT}/cat.png"
 STALE = f"{UNSIGNED}?ex=1&is=1&hm=stale"
 FRESH = f"{UNSIGNED}?ex={int(time.time()) + 3600:x}&is=2&hm=fresh"
+
+
+def answered(answer) -> dict:
+    """An error answer as the model is sent it: a dict, or the JSON text of
+    one when the privacy ledger covers it."""
+    content = answer.content
+    return json.loads(content) if isinstance(content, str) else content
 
 
 def picture(width=4, height=3, fmt="PNG") -> bytes:
@@ -310,7 +316,7 @@ class Wake:
         return json.loads(ModelMessagesTypeAdapter.dump_json(self.runner.history))
 
 
-async def test_a_raw_image_reaches_the_model_and_is_not_kept(web):
+async def test_a_raw_image_is_kept_as_it_was_shown(web):
     data = picture()
     web.files[UNSIGNED] = (data, "image/png")
 
@@ -322,19 +328,10 @@ async def test_a_raw_image_reaches_the_model_and_is_not_kept(web):
     assert web.fetched == [FRESH]
     assert wake.discord.requests[0].params["around"] == ATTACHMENT
     (kept,) = wake.returns(wake.runner.history)
-    assert kept.content == (
-        f"[raw image (image/png, 4x3) from {UNSIGNED} was shown during an earlier "
-        "wake and not kept; call web_read with raw=true to see it again]"
-    )
-    assert "raw_read" not in kept.metadata
-    stored = json.dumps(wake.dumped())
-    assert "iVBOR" not in stored
+    assert kept.content == shown.content
+    assert kept.metadata == shown.metadata
+    # Priced by its pixels, not by its base64.
     assert estimated_history_tokens(wake.runner.history) < 2_000
-    # Thinking signed over the picture goes with it.
-    later = wake.runner.history[2:]
-    assert not any(
-        isinstance(part, ThinkingPart) for message in later for part in message.parts
-    )
 
 
 async def test_the_default_stays_a_summary_and_is_the_members(web):
@@ -373,7 +370,7 @@ async def test_an_unseen_members_attachment_is_refused_while_rules_apply(web):
     wake = await Wake({"url": FRESH, "raw": True}, rules=Rules(KAI)).run()
 
     (answer,) = wake.returns()
-    assert answer.content["error"] == "attachment_unavailable"
+    assert answered(answer)["error"] == "attachment_unavailable"
     assert web.fetched == []
 
 
@@ -381,7 +378,7 @@ async def test_an_expired_link_with_no_message_says_so(web):
     wake = await Wake({"url": STALE, "raw": True}, discord=Discord([])).run()
 
     (answer,) = wake.returns()
-    assert answer.content["error"] == "link_expired"
+    assert answered(answer)["error"] == "link_expired"
 
 
 async def test_the_status_line_does_not_post_an_attachment_link(web):
@@ -411,7 +408,7 @@ async def test_raw_text_is_whole_or_an_error_with_size_and_limit(web):
     assert "40,001" in over.content["detail"]
     assert "40,000" in over.content["detail"]
     assert "bbbb" not in json.dumps(wake.dumped())
-    assert "aaaa" not in json.dumps(wake.dumped())
+    assert "a" * limit in json.dumps(wake.dumped())
 
 
 async def test_one_wake_takes_in_a_bounded_amount_of_raw_text(web):
@@ -433,8 +430,11 @@ async def test_one_wake_sees_a_bounded_number_of_raw_images(web):
     ).run()
 
     answers = wake.returns()
-    assert answers[most].content["error"] == "raw_limit"
     assert answers[most - 1].files
+    # Over the budget: the summary, and why, in the same result.
+    assert not answers[most].files
+    assert answers[most].content["summary"]
+    assert f"{most} raw images" in answers[most].content["not_raw"]
 
 
 @pytest.mark.parametrize(
@@ -511,12 +511,6 @@ async def test_an_image_over_the_byte_limit_says_its_size(web, monkeypatch):
 
     with pytest.raises(web_read_sources.RawReadError, match="limited to 10"):
         await web_read_sources.read_raw("https://e.com/a.png")
-
-
-def test_history_without_raw_reads_is_returned_as_is():
-    history = [ModelResponse(parts=[TextPart("hi")])]
-
-    assert without_raw_reads(history) is history
 
 
 async def test_signed_links_are_not_logged(caplog):

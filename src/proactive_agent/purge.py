@@ -45,7 +45,7 @@ from proactive_agent.agent import (
 from proactive_agent.contracts import PurgeCommand
 from proactive_agent.environment import InstructionStore
 from proactive_agent.errors import exception_type_name
-from proactive_agent.history import PartialPurgeError
+from proactive_agent.history import PartialPurgeError, over_save_cap
 from proactive_agent.keys import (
     DEAD_LETTER_STREAM_KEY,
     PRIVACY_PURGE_STREAM_KEY,
@@ -64,6 +64,8 @@ from proactive_agent.keys import (
     tombstone_cleared_key,
     wake_stream_key,
 )
+from proactive_agent.message_privacy import ledger_from_metadata
+from proactive_agent.optout_gate import without_members_files
 from proactive_agent.queue import WAKE_GROUP
 from proactive_agent.saved_text import TRANSCRIPT_LINE_START
 from proactive_agent.usage_meter import UsageMeter, wake_meter
@@ -155,6 +157,19 @@ def _keys_and_numbers(value) -> list[str]:
     return []
 
 
+def _without_binary_data(value):
+    if isinstance(value, dict):
+        binary = value.get("kind") == "binary"
+        return {
+            key: _without_binary_data(item)
+            for key, item in value.items()
+            if not (binary and key == "data")
+        }
+    if isinstance(value, list):
+        return [_without_binary_data(item) for item in value]
+    return value
+
+
 def _searched_texts(history: list[dict]) -> list[str]:
     """Every string in ``history`` to search for the user.
 
@@ -163,7 +178,8 @@ def _searched_texts(history: list[dict]) -> list[str]:
     once per level: tools store JSON text, where ``Zo\\u00eb`` or the ``n``
     of ``\\nKai`` hides a name.
     """
-    texts = string_leaves(history)
+    # A picture's base64 is not text: short names would match it by chance.
+    texts = string_leaves(_without_binary_data(history))
     for message in history:
         for part in message.get("parts", ()):
             texts += _keys_and_numbers(part.get("args"))
@@ -193,6 +209,7 @@ def history_needs_no_fold(history: list[dict], user_id: str, names: list[str]) -
       nickname nobody listed, so the history is folded.
     - Member lines inside structured (non-string) tool output cannot be
       checked line by line and count as unattributed.
+    - A raw file nobody could attribute to a message may be the user's.
     """
     # Searched over the decoded strings, never the JSON text: escaping would
     # hide a name holding a quote, backslash, tab or newline.
@@ -204,6 +221,11 @@ def history_needs_no_fold(history: list[dict], user_id: str, names: list[str]) -
             if part.get("part_kind") not in ("user-prompt", "tool-return"):
                 continue
             content = part.get("content")
+            if part.get("tool_name") == "web_read" and any(
+                segment.unverified
+                for segment in ledger_from_metadata(part.get("metadata")) or ()
+            ):
+                return False
             if not isinstance(content, str):
                 if any("[id=" in leaf for leaf in string_leaves(content)):
                     return False
@@ -225,6 +247,11 @@ class PurgeFailed(Exception):
 
 class PurgeRetry(PurgeFailed):
     """Failed after Postgres was already purged: keep the entry pending."""
+
+
+class PurgeUnsaved(PurgeFailed):
+    """The saved history still has to be replaced and was not: nothing was
+    written, and the entry stays pending."""
 
 
 @dataclass
@@ -935,7 +962,7 @@ class PrivacyPurgeConsumer:
                 guild_id,
                 type(error).__name__,
             )
-            retry = isinstance(error, PartialPurgeError | PurgeRetry)
+            retry = isinstance(error, PartialPurgeError | PurgeRetry | PurgeUnsaved)
             detail = _error_detail("purge", error)
             try:
                 tombstoned = await self._repository.is_invalid(guild_id)
@@ -1144,9 +1171,30 @@ class PrivacyPurgeConsumer:
             return "history empty", False
         clean = history_needs_no_fold(snapshot.history, command.user_id, names)
         hits["history"] = 0
+        # A history that could not be saved is folded even when clean: it would
+        # be refused again, and Postgres still holds an older copy.
+        unsaveable = over_save_cap(
+            snapshot.history
+        ) or self._writer.was_refused_as_too_large(guild_id)
+        # Postgres can lag v1 (a refused, failed or pending save), and the copy
+        # it holds may still name the user.
+        try:
+            durable = await self._api.get_history(guild_id)
+        except Exception as error:
+            raise PurgeUnsaved("saved history not checked") from error
+        behind = (
+            durable is not None
+            and durable.checksum != snapshot.checksum
+            and not history_needs_no_fold(durable.history, command.user_id, names)
+        )
+        must_replace = unsaveable or behind
+        # What the purge must not give up on: a save that was refused, or one
+        # owed to Postgres alone, which nothing else would make.
+        keep_pending = unsaveable or (behind and clean)
         # A clean history is still written when the write itself is needed:
-        # to migrate legacy, to clear a tombstone, or before deleting legacy.
-        if clean and not (migrated or tombstoned or drop_legacy):
+        # to migrate legacy, to clear a tombstone, before deleting legacy, or
+        # to replace what Postgres holds.
+        if clean and not (migrated or tombstoned or drop_legacy or must_replace):
             return "history already attributed and clean", False
         notes: list[PrivacyNote] = []
 
@@ -1155,29 +1203,40 @@ class PrivacyPurgeConsumer:
             notes.append(note)
             return note.text
 
-        if clean:
-            serialized = snapshot.history
-        else:
-            history: list[ModelMessage] = list(
-                ModelMessagesTypeAdapter.validate_json(json.dumps(snapshot.history))
+        try:
+            if clean and not unsaveable:
+                serialized = snapshot.history
+            else:
+                history: list[ModelMessage] = list(
+                    ModelMessagesTypeAdapter.validate_json(
+                        json.dumps(
+                            without_members_files(snapshot.history, command.user_id)
+                        )
+                    )
+                )
+                purged = await purge_agent_history(history, summarize=summarize)
+                serialized = json.loads(ModelMessagesTypeAdapter.dump_json(purged))
+            # Belt and braces over the note validator: nothing written may hold
+            # the id, whichever summarizer produced it.
+            if any(command.user_id in leaf for leaf in _searched_texts(serialized)):
+                raise PurgeFailed("purged history still held the user id")
+            if fence.lost:
+                raise PurgeFailed("fence lost before the history write")
+            _snapshot, _v1_written = await self._writer.replace_purged(
+                guild_id,
+                serialized,
+                previous_revision=snapshot.revision,
+                tombstone={
+                    "run_id": str(command.run_id),
+                    "request_id": str(command.request_id),
+                },
             )
-            purged = await purge_agent_history(history, summarize=summarize)
-            serialized = json.loads(ModelMessagesTypeAdapter.dump_json(purged))
-        # Belt and braces over the note validator: nothing written may hold
-        # the id, whichever summarizer produced it.
-        if any(command.user_id in leaf for leaf in _searched_texts(serialized)):
-            raise PurgeFailed("purged history still held the user id")
-        if fence.lost:
-            raise PurgeFailed("fence lost before the history write")
-        _snapshot, _v1_written = await self._writer.replace_purged(
-            guild_id,
-            serialized,
-            previous_revision=snapshot.revision,
-            tombstone={
-                "run_id": str(command.run_id),
-                "request_id": str(command.request_id),
-            },
-        )
+        except PartialPurgeError:
+            raise
+        except Exception as error:
+            if not keep_pending:
+                raise
+            raise PurgeUnsaved("saved history not replaced") from error
         stores.extend([STORE_POSTGRES_HISTORY, STORE_REDIS_HISTORY])
         if tombstoned and str(old_tombstone.get("run_id", "")) != str(command.run_id):
             await self._note_tombstone_cleared(old_tombstone, guild_id, "later run")
