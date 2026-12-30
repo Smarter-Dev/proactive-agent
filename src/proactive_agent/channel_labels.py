@@ -10,19 +10,21 @@ The worker's own channel list, watch-instruction headings and
 nia allowed everything still holds her title after she opts out or allows
 only messages addressed to the bot.
 
-So each channel name in such a saved line is shown only when Discord
-shows now that it may be (in saved history whether or not any member has a
-rule, since a name the channel no longer has is stale either way; in idle
-and dream summaries and queued notifications while any member has one): it
-is the channel's current
-name, and the channel is not a thread (its name is the admins'), or is a
-thread whose owner's rules do not hide its title (title_hidden). Any other
-name (an old name, a hidden title, a thread with no owner, a channel
-Discord could not be asked about, one past this wake's lookups) is
-replaced by the channel's id. A notification header that names
-its channel only by name keeps it when the name is one of the guild's
-listed channels (threads are never listed), and gets
-UNCHECKED_CHANNEL_NAME otherwise.
+Saved history is sent to the model again, so a name in it changes only for
+privacy. With no member rule it never does. While any member has one, a
+thread's titles, old and new, are shown unless its owner's rules hide them
+(title_hidden), and any other channel's name is shown when the channel was
+seen with it. Both facts are remembered (cleared_names), so a rename, a
+deleted channel, a failed lookup or a spent limit changes nothing already
+cleared. A name never cleared (no owner known, never seen, a channel Discord
+could not be asked about) is replaced by the channel's id. A notification
+header that names its channel only by name keeps it when the guild's channel
+list holds or held it, and gets UNCHECKED_CHANNEL_NAME otherwise.
+
+Queued notifications show a name only while any member has no rule or it is
+the channel's current name and may be shown (ChannelNameCheck). Idle and
+dream summaries, which cannot ask Discord, show none while any member has a
+rule.
 
 A name never holds a newline, so a replacement keeps every line and a
 ledger still describes its text.
@@ -34,12 +36,14 @@ import logging
 import re
 from dataclasses import dataclass
 
+from proactive_agent.cleared_names import THREAD_CHANNEL_TYPES, ClearedNames
 from proactive_agent.discord import DiscordRESTError
 from proactive_agent.saved_text import NOTIFICATION_HEADER
 
 logger = logging.getLogger(__name__)
 
-THREAD_CHANNEL_TYPES = frozenset({10, 11, 12})
+# What stands for a thread's title that is withheld; not a name to check.
+HIDDEN_POST_TITLE = "a post by someone who opted out"
 # Discord requests one wake may spend on channel names (one per channel,
 # one for the guild's channel list).
 MAX_CHANNEL_LOOKUPS_PER_WAKE = 25
@@ -152,7 +156,7 @@ def _header_label(header: re.Match) -> ChannelLabel | None:
 def _label(
     start: int, end: int, name: str, channel_id: str | None
 ) -> ChannelLabel | None:
-    if name == channel_id:
+    if name == channel_id or name == HIDDEN_POST_TITLE:
         return None
     return ChannelLabel(start, end, name, channel_id)
 
@@ -274,18 +278,6 @@ class ChannelNameCheck:
             channel_id: self._shown_name(channel)
             for channel_id, channel in (known_channels or {}).items()
         }
-        self._listed_names: frozenset[str] | None = None
-
-    async def shown(self, labels: list[ChannelLabel]) -> ShownChannels:
-        names_with_ids = set()
-        names = set()
-        for label in labels:
-            if label.channel_id is not None:
-                if await self.name_shown(label.channel_id, label.name):
-                    names_with_ids.add((label.channel_id, label.name))
-            elif await self.name_listed(label.name):
-                names.add(label.name)
-        return ShownChannels(frozenset(names_with_ids), frozenset(names))
 
     async def name_shown(self, channel_id: str, name: str) -> bool:
         """Whether ``name`` may be shown for the channel: it is the channel's
@@ -309,29 +301,6 @@ class ChannelNameCheck:
         self._shown_name_by_id[channel_id] = shown_name
         return shown_name
 
-    async def name_listed(self, name: str) -> bool:
-        """Whether the name is one of the guild's listed channels' (never a
-        thread's); False when the list could not be read."""
-        if self._listed_names is None:
-            if self._lookups_left < 1:
-                return False
-            self._lookups_left -= 1
-            self._listed_names = await self._read_listed_names()
-        return name in self._listed_names
-
-    async def _read_listed_names(self) -> frozenset[str]:
-        try:
-            listing = await self._discord.guild_channels(self._guild_id)
-        except DiscordRESTError as error:
-            logger.warning("channel list read failed status=%s", error.status_code)
-            return frozenset()
-        return frozenset(
-            channel["name"]
-            for channel in listing
-            if isinstance(channel.get("name"), str)
-            and channel.get("type") not in THREAD_CHANNEL_TYPES
-        )
-
     def _shown_name(self, channel: dict) -> str | None:
         """The channel's current name when it may be shown; None otherwise."""
         name = channel.get("name")
@@ -342,30 +311,125 @@ class ChannelNameCheck:
         return None if title_hidden(channel, self._blocked_users) else name
 
 
+class SavedNames:
+    """Which saved channel names may stay, from what is remembered
+    (ClearedNames), asking Discord only about names not yet cleared."""
+
+    def __init__(
+        self,
+        cleared: ClearedNames,
+        discord,
+        blocked_users,
+        guild_id: str,
+        *,
+        known_channels: dict[str, dict],
+        max_lookups: int,
+    ):
+        self._cleared = cleared
+        self._discord = discord
+        self._blocked_users = blocked_users
+        self._guild_id = guild_id
+        self._known_channels = known_channels
+        self._lookups_left = max_lookups
+
+    async def shown(self, labels: list[ChannelLabel]) -> ShownChannels:
+        pairs = dict.fromkeys(
+            (label.channel_id, label.name)
+            for label in labels
+            if label.channel_id is not None
+        )
+        names = {label.name for label in labels if label.channel_id is None}
+        return ShownChannels(
+            await self._shown_pairs(list(pairs)), await self._shown_names(names)
+        )
+
+    async def _shown_pairs(
+        self, pairs: list[tuple[str, str]]
+    ) -> frozenset[tuple[str, str]]:
+        await self._cleared.record(self._known_channels.values())
+        ids = list(dict.fromkeys(channel_id for channel_id, _ in pairs))
+        owners = await self._cleared.owners(ids)
+        seen = await self._cleared.names(pairs)
+        unknown = dict.fromkeys(
+            channel_id
+            for channel_id, name in pairs
+            if channel_id not in owners
+            and (channel_id, name) not in seen
+            and channel_id not in self._known_channels
+        )
+        if await self._ask(list(unknown)):
+            owners = await self._cleared.owners(ids)
+            seen = await self._cleared.names(pairs)
+        return frozenset(
+            (channel_id, name)
+            for channel_id, name in pairs
+            if (
+                not self._hidden(channel_id, owners[channel_id])
+                if channel_id in owners
+                else (channel_id, name) in seen
+            )
+        )
+
+    def _hidden(self, thread_id: str, owner_id: str) -> bool:
+        thread = {"id": thread_id, "owner_id": owner_id}
+        return title_hidden(thread, self._blocked_users)
+
+    async def _ask(self, channel_ids: list[str]) -> bool:
+        """Read and remember these channels, within this wake's lookups."""
+        channels = []
+        for channel_id in channel_ids[: max(self._lookups_left, 0)]:
+            self._lookups_left -= 1
+            try:
+                channels.append(await self._discord.channel(channel_id))
+            except DiscordRESTError as error:
+                logger.warning("channel name check failed status=%s", error.status_code)
+        await self._cleared.record(channels)
+        return bool(channels)
+
+    async def _shown_names(self, names: set[str]) -> frozenset[str]:
+        shown = await self._cleared.listed(sorted(names))
+        if names <= shown or self._lookups_left < 1:
+            return frozenset(shown)
+        self._lookups_left -= 1
+        try:
+            listing = await self._discord.guild_channels(self._guild_id)
+        except DiscordRESTError as error:
+            logger.warning("channel list read failed status=%s", error.status_code)
+            return frozenset(shown)
+        listed = {
+            channel["name"]
+            for channel in listing
+            if isinstance(channel.get("name"), str)
+            and channel.get("type") not in THREAD_CHANNEL_TYPES
+        }
+        await self._cleared.record_listed(sorted(listed))
+        return frozenset(shown | (names & listed))
+
+
 async def withhold_unshown_channel_names(
     history: list[dict],
     discord,
     blocked_users,
     *,
     guild_id: str,
+    cleared: ClearedNames,
     known_channels: dict[str, dict] | None = None,
     max_lookups: int = MAX_CHANNEL_LOOKUPS_PER_WAKE,
 ) -> list[dict]:
-    """A copy of the serialized history with every channel name Discord
-    does not show may be shown replaced. It runs whether or not any member
-    has a rule: a saved name the channel no longer has (a renamed channel,
-    a thread title saved by an older bot) is stale either way. Without a
-    loaded list nothing is checked. The input is not mutated."""
-    if blocked_users is None:
+    """A copy of the serialized history with every channel name that privacy
+    does not allow replaced; the history itself while no member has a rule
+    (or no list is loaded). The input is not mutated."""
+    if blocked_users is None or not blocked_users.has_restrictions:
         return history
     labels = labels_in(channel_naming_texts(history))
     if not labels:
         return history
-    check = ChannelNameCheck(
+    saved = SavedNames(
+        cleared,
         discord,
         blocked_users,
         guild_id,
-        known_channels=known_channels,
+        known_channels=known_channels or {},
         max_lookups=max_lookups,
     )
-    return with_unshown_names_replaced(history, await check.shown(labels))
+    return with_unshown_names_replaced(history, await saved.shown(labels))

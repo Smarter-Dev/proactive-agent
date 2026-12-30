@@ -28,11 +28,13 @@ from proactive_agent.agent import (
 )
 from proactive_agent.brief import Channels, memory_changes, recipe_changes, told
 from proactive_agent.channel_labels import (
+    HIDDEN_POST_TITLE,
     THREAD_CHANNEL_TYPES,
     title_hidden,
     withhold_unshown_channel_names,
 )
 from proactive_agent.channel_mentions import channel_names, link_parts, names_a_channel
+from proactive_agent.cleared_names import ClearedNames
 from proactive_agent.contracts import ControlCommand, NotificationEnvelope
 from proactive_agent.discord import DiscordRESTError
 from proactive_agent.engine import AgentEngine
@@ -122,7 +124,6 @@ FORUM_PARENT_CACHE_MAX_ENTRIES = 10_000
 
 # Shown instead of the title of a post whose author opted out: their words
 # never reach a model, and a post's title is theirs.
-HIDDEN_POST_TITLE = "a post by someone who opted out"
 
 
 def thread_title(
@@ -462,6 +463,10 @@ class GuildRuntime:
     def posts(self) -> DiscordSender:
         return self.sender or DiscordSender(self.discord)
 
+    @property
+    def cleared_names(self) -> ClearedNames:
+        return ClearedNames(self.redis, self.guild_id)
+
     async def process(self, batch: WakeBatch) -> ActivationResult:
         scheduled = batch.scheduled
         if batch.guild_id != self.guild_id or (
@@ -511,6 +516,8 @@ class GuildRuntime:
                     )
                 )
             instruction_stores[row.channel_id] = store
+        # Before any of these names can be saved (channel_labels).
+        await self.cleared_names.record(fetched_channels.values())
 
         # The enabled rows' text channels, before any thread joins them.
         row_channels = dict(enabled_channels)
@@ -973,12 +980,15 @@ class GuildRuntime:
     async def _withhold_unshown_channel_names(
         self, fetched_channels: dict[str, dict]
     ) -> None:
-        """Replace each saved channel name Discord does not show may be
-        shown now (channel_labels): a thread's title whose owner limited
-        access since it was saved, whoever wrote the messages under it, or
-        a name the channel no longer has, whether or not anyone has a rule.
+        """While any member has a rule, replace each saved channel name it
+        hides or that was never cleared (channel_labels): a thread's titles
+        once its owner limited access, whoever wrote the messages under it.
         Runs after the recheck, whose rebuilt headers name channels by id."""
-        if self.blocked_users is None or not self.engine.agent_runner.history:
+        if (
+            self.blocked_users is None
+            or not self.blocked_users.has_restrictions
+            or not self.engine.agent_runner.history
+        ):
             return
         dumped = json.loads(
             ModelMessagesTypeAdapter.dump_json(self.engine.agent_runner.history)
@@ -988,6 +998,7 @@ class GuildRuntime:
             self.discord,
             self.blocked_users,
             guild_id=self.guild_id,
+            cleared=self.cleared_names,
             known_channels=fetched_channels,
         )
         self._adopt_revised_history(dumped, withheld)
@@ -1376,6 +1387,7 @@ class GuildRuntime:
             if status == 404:
                 self._remember_thread_parent(channel_id, None)
             return None, None
+        await self.cleared_names.record([post])
         if channel_id not in self.thread_parents:
             parent_id = post.get("parent_id")
             self._remember_thread_parent(
@@ -1437,6 +1449,7 @@ class GuildRuntime:
                     parent = await self.discord.channel(parent_id)
                 except DiscordRESTError:
                     parent = None
+        await self.cleared_names.record([channel])
         return channel_details_text(channel, parent, self.blocked_users)
 
     async def _postable(self, channel_ids) -> set[str]:

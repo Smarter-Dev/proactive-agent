@@ -39,6 +39,7 @@ from proactive_agent.history import (
 )
 from proactive_agent.keys import (
     PRIVACY_PURGE_STREAM_KEY,
+    cleared_names_key,
     history_invalid_key,
     history_key,
     legacy_history_key,
@@ -191,11 +192,15 @@ async def test_purge_leaves_no_trace_of_the_target_and_keeps_the_bystander(
     runtime = await replica.wake()  # in-RAM history now holds kai's words
     assert leaks(runtime.engine.seen_histories[0])
     attempts_before = len(api.put_attempts)
+    threads = cleared_names_key(GUILD)
+    await redis_client.hset(threads, mapping={"owner:1": TARGET, "owner:2": BYSTANDER})
     await replica.consumer.initialize()
     await submit(redis_client, command())
 
     assert await replica.consumer.poll_once() == 1
 
+    assert not await redis_client.hexists(threads, "owner:1")
+    assert await redis_client.hexists(threads, "owner:2")
     v1 = await stored_v1(redis_client)
     assert not leaks(v1)
     assert "ship Rust 1.95" in v1 and BYSTANDER in v1
