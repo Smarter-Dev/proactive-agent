@@ -28,7 +28,6 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     ModelResponsePart,
-    RetryPromptPart,
     SystemPromptPart,
     TextPart,
     ThinkingPart,
@@ -46,7 +45,6 @@ from proactive_agent.environment import (
     WakeActions,
 )
 from proactive_agent.errors import exception_trace
-from proactive_agent.files import FILE_TOOL_NAMES
 from proactive_agent.message_privacy import LedgeredText
 from proactive_agent.transcript import ISO_STAMP
 from proactive_agent.types import ProposedReaction, ProposedResponse
@@ -916,28 +914,6 @@ def with_brief_ledger(
     return messages
 
 
-def without_file_data(messages: list[ModelMessage]) -> list[ModelMessage]:
-    """Keep tool pairs valid but expire paths and file text at the end of the wake."""
-
-    def sanitized(part):
-        if getattr(part, "tool_name", None) in FILE_TOOL_NAMES:
-            if isinstance(part, ToolCallPart):
-                return replace(part, args={})
-            if isinstance(part, (ToolReturnPart, RetryPromptPart)):
-                return replace(part, content="File data expired. Reopen if needed.")
-        return part
-
-    return [
-        replace(message, parts=[sanitized(part) for part in message.parts])
-        if any(
-            getattr(part, "tool_name", None) in FILE_TOOL_NAMES
-            for part in message.parts
-        )
-        else message
-        for message in messages
-    ]
-
-
 # A tool return's metadata key: the text its content becomes after the wake.
 RAW_READ_KEY = "raw_read"
 
@@ -1582,9 +1558,7 @@ class KimiAgentRunner:
             # below rewrite.
             new_messages = with_brief_ledger(new_messages, ledgered_brief)
         new_messages = without_link_signatures(
-            without_raw_reads(
-                without_file_data(without_stored_instructions(new_messages))
-            )
+            without_raw_reads(without_stored_instructions(new_messages))
         )
         self.history = [*self.history, *new_messages]
         add_usage(usage, usage_dict(result.usage, result.new_messages()))

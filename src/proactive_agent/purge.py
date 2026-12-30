@@ -125,6 +125,60 @@ _SKIM_LINE_PREFIX = re.compile(
 )
 
 
+_JSON_ESCAPE = re.compile(
+    r"\\u([dD][89abAB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})"
+    r"|\\u([0-9a-fA-F]{4})"
+    r"""|\\(["\\/bfnrt])"""
+)
+_JSON_SHORT_ESCAPES = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+
+
+def _unescaped(match: re.Match) -> str:
+    high, low, code, short = match.groups()
+    if high:
+        pair = (int(high, 16) - 0xD800) * 0x400 + int(low, 16) - 0xDC00
+        return chr(0x10000 + pair)
+    if code:
+        return chr(int(code, 16))
+    return _JSON_SHORT_ESCAPES.get(short, short)
+
+
+def _keys_and_numbers(value) -> list[str]:
+    """Every object key and whole number inside a JSON-like value, as text."""
+    if isinstance(value, dict):
+        found = [str(key) for key in value]
+        return found + [t for item in value.values() for t in _keys_and_numbers(item)]
+    if isinstance(value, list | tuple):
+        return [t for item in value for t in _keys_and_numbers(item)]
+    if type(value) is int and 0 < value < 2**64:
+        return [str(value)]
+    return []
+
+
+def _searched_texts(history: list[dict]) -> list[str]:
+    """Every string in ``history`` to search for the user.
+
+    Structured tool arguments, results and retry errors add their keys and
+    whole numbers. A string that holds JSON escapes is searched decoded too,
+    once per level: tools store JSON text, where ``Zo\\u00eb`` or the ``n``
+    of ``\\nKai`` hides a name.
+    """
+    texts = string_leaves(history)
+    for message in history:
+        for part in message.get("parts", ()):
+            texts += _keys_and_numbers(part.get("args"))
+            texts += _keys_and_numbers(part.get("content"))
+    decoded = []
+    for text in texts:
+        while "\\" in text:
+            plain = _JSON_ESCAPE.sub(_unescaped, text)
+            if plain == text:
+                break
+            decoded.append(plain)
+            text = plain
+    return texts + decoded
+
+
 def history_needs_no_fold(history: list[dict], user_id: str, names: list[str]) -> bool:
     """True only if folding could not remove anything about the user.
 
@@ -142,7 +196,7 @@ def history_needs_no_fold(history: list[dict], user_id: str, names: list[str]) -
     """
     # Searched over the decoded strings, never the JSON text: escaping would
     # hide a name holding a quote, backslash, tab or newline.
-    for leaf in string_leaves(history):
+    for leaf in _searched_texts(history):
         if user_id in leaf or name_hits(leaf, names):
             return False
     for message in history:
@@ -1111,7 +1165,7 @@ class PrivacyPurgeConsumer:
             serialized = json.loads(ModelMessagesTypeAdapter.dump_json(purged))
         # Belt and braces over the note validator: nothing written may hold
         # the id, whichever summarizer produced it.
-        if any(command.user_id in leaf for leaf in string_leaves(serialized)):
+        if any(command.user_id in leaf for leaf in _searched_texts(serialized)):
             raise PurgeFailed("purged history still held the user id")
         if fence.lost:
             raise PurgeFailed("fence lost before the history write")

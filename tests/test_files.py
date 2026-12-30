@@ -5,18 +5,21 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from claude_fakes import ClaudeServer, text_reply, tool_reply
+from pydantic_ai import Agent
 from pydantic_ai.messages import (
-    ModelRequest,
-    ModelResponse,
+    ModelMessagesTypeAdapter,
     RetryPromptPart,
     ToolCallPart,
     ToolReturnPart,
 )
 
-from proactive_agent.agent import ToolBudget, without_file_data
+from proactive_agent import models
+from proactive_agent.agent import KimiAgentRunner, ToolBudget
 from proactive_agent.api import ApplicationAPI
+from proactive_agent.credentials import encode_credential
 from proactive_agent.files import (
-    FILE_TOOL_NAMES,
+    FILE_TOOLS,
     create_file,
     delete_file,
     edit_file,
@@ -81,7 +84,7 @@ async def test_files_wire_and_budget(caplog):
         ]
         ctx.deps.budget = ToolBudget(limit=0, reserve=0)
         for tool in parity_tool_functions():
-            if tool.__name__ in FILE_TOOL_NAMES:
+            if tool.__name__ in {file_tool.__name__ for file_tool in FILE_TOOLS}:
                 await tool(ctx)
         assert len(requests) == 6
         assert "private" not in caplog.text and "detail" not in caplog.text
@@ -118,14 +121,84 @@ async def test_refusals_and_old_web(code, body, expected):
         await ctx.deps.api.close()
 
 
-def test_file_calls_results_and_retries_expire_before_history_save():
-    call = ToolCallPart("create_file", {"path": "private", "content": "sensitive"}, "a")
-    other = ToolCallPart("remember", {"text": "ok"}, "b")
-    reply = ToolReturnPart("open_file", "sensitive", tool_call_id="c")
-    retry = RetryPromptPart("private", tool_name="create_file", tool_call_id="a")
-    history = [ModelResponse(parts=[call, other]), ModelRequest(parts=[reply, retry])]
-    saved = without_file_data(history)
-    assert "sensitive" not in str(saved) and "private" not in str(saved)
-    assert saved[0].parts[1] is other
-    assert saved[0].parts[0].tool_call_id == "a"
-    assert reply.content == "sensitive" and call.args["path"] == "private"
+def sent_blocks(messages: list[dict]) -> list[dict]:
+    """A request's messages without the cache markers, which move each turn."""
+    return [
+        {
+            "role": message["role"],
+            "content": [
+                {key: value for key, value in block.items() if key != "cache_control"}
+                for block in message["content"]
+            ],
+        }
+        for message in messages
+    ]
+
+
+async def test_file_calls_results_and_errors_stay_in_history(monkeypatch):
+    monkeypatch.setenv("KMSVP8", encode_credential("k"))
+    monkeypatch.delenv("LITELLM_ENDPOINT", raising=False)
+
+    def call(call_id: str, name: str, arguments: dict) -> dict:
+        reply = tool_reply(name, arguments)
+        reply["content"][0]["id"] = call_id
+        return reply
+
+    server = ClaudeServer(
+        [
+            call("a", "create_file", {"path": "plans/jam.md", "content": "Friday\n"}),
+            call("b", "open_file", {"path": "plans/jam.md"}),
+            call("c", "open_file", {"path": "plans/none.md"}),
+            call("d", "open_file", {}),  # no path: sent back as a retry
+            text_reply("done"),
+            text_reply("still done"),
+        ]
+    )
+    monkeypatch.setattr(
+        models, "AnthropicProvider", lambda *, api_key: server.provider(api_key)
+    )
+
+    def respond(request):
+        payload = json.loads(request.content)
+        if request.url.path.endswith("/create"):
+            return httpx.Response(200, json={"ok": True})
+        if payload["path"] == "plans/none.md":
+            return httpx.Response(404, json={"detail": "No such file."})
+        return httpx.Response(200, json={"content": "Friday\n", "next_line": None})
+
+    agent = Agent(models.build_model("claude-opus-5-6"), instructions="guild")
+    agent.tool(create_file)
+    agent.tool(open_file)
+    runner = KimiAgentRunner(agent=agent, summarize=None)
+    deps = context(respond).deps
+    try:
+        await runner.wake("first", deps)
+        saved = ModelMessagesTypeAdapter.dump_json(runner.history)
+        await runner.wake("second", deps)
+    finally:
+        await deps.api.close()
+
+    parts = [
+        part
+        for message in ModelMessagesTypeAdapter.validate_json(saved)
+        for part in message.parts
+    ]
+    calls = [part for part in parts if isinstance(part, ToolCallPart)]
+    assert [part.args_as_dict() for part in calls] == [
+        {"path": "plans/jam.md", "content": "Friday\n"},
+        {"path": "plans/jam.md"},
+        {"path": "plans/none.md"},
+        {},
+    ]
+    created, opened, missing = [
+        part.content for part in parts if isinstance(part, ToolReturnPart)
+    ]
+    assert created == "Done."
+    assert json.loads(opened) == {"content": "Friday\n", "next_line": None}
+    assert "No such file." in missing
+    (retry,) = [part for part in parts if isinstance(part, RetryPromptPart)]
+    assert retry.tool_name == "open_file"
+    before, after = server.requests[-2:]
+    previous = sent_blocks(before["messages"])
+    assert sent_blocks(after["messages"])[: len(previous)] == previous
+    assert after["tools"] == before["tools"] and after["system"] == before["system"]

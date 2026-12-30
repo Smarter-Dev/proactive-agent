@@ -84,4 +84,3 @@ async def _write(ctx, operation, **payload):
 
 
 FILE_TOOLS = (list_files, open_file, create_file, edit_file, rename_file, delete_file)
-FILE_TOOL_NAMES = frozenset(tool.__name__ for tool in FILE_TOOLS)

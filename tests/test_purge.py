@@ -23,9 +23,11 @@ from purge_fakes import (
 )
 from pydantic_ai.messages import (
     ModelMessage,
+    ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
@@ -742,3 +744,37 @@ async def test_purge_rewrites_bill_their_model_requests(redis_client, world):
     assert len(entry["requests"]) == len(calls) > 0
     assert entry["input_tokens"] == sum(r["input_tokens"] for r in entry["requests"])
     assert TARGET not in json.dumps(report, default=str)
+
+
+async def test_a_name_behind_a_json_escape_in_tool_arguments_is_folded_away(
+    redis_client, world
+):
+    api = world
+    history = dump(
+        [
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "create_file",
+                        json.dumps({"content": f"rules:\n{TARGET_NAME} chairs"}),
+                        "c1",
+                    )
+                ]
+            ),
+            ModelRequest(
+                parts=[ToolReturnPart("create_file", "Done.", tool_call_id="c1")]
+            ),
+        ]
+    )
+    api.durable[GUILD] = build_snapshot(GUILD, history, revision=3)
+    await redis_client.delete(history_key(GUILD), legacy_history_key(GUILD))
+    replica = Replica(redis_client, api, honest_model([]), name="a")
+    await replica.consumer.initialize()
+    await submit(redis_client, command())
+
+    await replica.consumer.poll_once()
+
+    assert "create_file" not in json.dumps(api.durable[GUILD].history)
+    assert "create_file" not in await stored_v1(redis_client)
+    assert [ack["outcome"] for ack in api.acks] == ["purged"]
+    await replica.writer.close(timeout=1)
