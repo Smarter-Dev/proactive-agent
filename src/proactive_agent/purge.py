@@ -64,6 +64,8 @@ from proactive_agent.keys import (
     tombstone_cleared_key,
     wake_stream_key,
 )
+from proactive_agent.message_privacy import ledger_from_metadata
+from proactive_agent.optout_gate import without_members_files
 from proactive_agent.queue import WAKE_GROUP
 from proactive_agent.saved_text import TRANSCRIPT_LINE_START
 from proactive_agent.usage_meter import UsageMeter, wake_meter
@@ -155,6 +157,19 @@ def _keys_and_numbers(value) -> list[str]:
     return []
 
 
+def _without_binary_data(value):
+    if isinstance(value, dict):
+        binary = value.get("kind") == "binary"
+        return {
+            key: _without_binary_data(item)
+            for key, item in value.items()
+            if not (binary and key == "data")
+        }
+    if isinstance(value, list):
+        return [_without_binary_data(item) for item in value]
+    return value
+
+
 def _searched_texts(history: list[dict]) -> list[str]:
     """Every string in ``history`` to search for the user.
 
@@ -163,7 +178,8 @@ def _searched_texts(history: list[dict]) -> list[str]:
     once per level: tools store JSON text, where ``Zo\\u00eb`` or the ``n``
     of ``\\nKai`` hides a name.
     """
-    texts = string_leaves(history)
+    # A picture's base64 is not text: short names would match it by chance.
+    texts = string_leaves(_without_binary_data(history))
     for message in history:
         for part in message.get("parts", ()):
             texts += _keys_and_numbers(part.get("args"))
@@ -193,6 +209,7 @@ def history_needs_no_fold(history: list[dict], user_id: str, names: list[str]) -
       nickname nobody listed, so the history is folded.
     - Member lines inside structured (non-string) tool output cannot be
       checked line by line and count as unattributed.
+    - A raw file nobody could attribute to a message may be the user's.
     """
     # Searched over the decoded strings, never the JSON text: escaping would
     # hide a name holding a quote, backslash, tab or newline.
@@ -204,6 +221,11 @@ def history_needs_no_fold(history: list[dict], user_id: str, names: list[str]) -
             if part.get("part_kind") not in ("user-prompt", "tool-return"):
                 continue
             content = part.get("content")
+            if part.get("tool_name") == "web_read" and any(
+                segment.unverified
+                for segment in ledger_from_metadata(part.get("metadata")) or ()
+            ):
+                return False
             if not isinstance(content, str):
                 if any("[id=" in leaf for leaf in string_leaves(content)):
                     return False
@@ -1159,7 +1181,11 @@ class PrivacyPurgeConsumer:
             serialized = snapshot.history
         else:
             history: list[ModelMessage] = list(
-                ModelMessagesTypeAdapter.validate_json(json.dumps(snapshot.history))
+                ModelMessagesTypeAdapter.validate_json(
+                    json.dumps(
+                        without_members_files(snapshot.history, command.user_id)
+                    )
+                )
             )
             purged = await purge_agent_history(history, summarize=summarize)
             serialized = json.loads(ModelMessagesTypeAdapter.dump_json(purged))

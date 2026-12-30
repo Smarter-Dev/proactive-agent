@@ -15,23 +15,31 @@ import httpx
 from PIL import Image
 
 from proactive_agent import safe_fetch, web_fetch
+from proactive_agent.pictures import (
+    PictureLimit,
+    fitted_size,
+    picture_limit,
+    shrunk,
+)
 from proactive_agent.safe_fetch import FetchRefused
 
 # The longest text a raw read returns: about 10,000 tokens, a tenth of the
 # history budget. Long articles, READMEs and source files fit; anything longer
 # is what the summary is for.
 RAW_TEXT_LIMIT = 40_000
-# All the raw text one wake may take in: the reads stay in context until it ends.
+# All the raw text one wake may take in: the reads stay in history until
+# compaction folds them.
 RAW_TEXT_PER_WAKE = 160_000
 # Past 20 images a request has tighter size rules, and each is re-sent on
-# every later request of the wake.
+# every later request until compaction folds it.
 RAW_IMAGES_PER_WAKE = 10
+# And their bytes, after any resize: with what history may already hold
+# (pictures.HISTORY_BYTES) the saved history stays under the web API's cap.
+RAW_IMAGE_BYTES_PER_WAKE = 4_000_000
 # Raw downloads one wake may start, counted before each, whatever comes back.
 RAW_FETCHES_PER_WAKE = 20
 # Claude's per-image limit is 10 MB of base64, three quarters of that raw.
 RAW_IMAGE_BYTES = 7_500_000
-# All the raw images of a wake, re-sent together on each later request.
-RAW_IMAGE_BYTES_PER_WAKE = 20_000_000
 RAW_IMAGE_SIDE = 8000
 # Decoding takes four bytes a pixel: about 100 MB at this size.
 RAW_IMAGE_PIXELS = 25_000_000
@@ -253,10 +261,11 @@ def _text(content: str) -> RawContent:
     return RawContent(kind="text", text=content)
 
 
-def _image(data: bytes) -> RawContent | None:
+def _image(data: bytes, limit: PictureLimit) -> RawContent | None:
     """The image checked as Claude will take it; None for other bytes. A
     request with a picture Claude refuses fails the whole wake, so it is
-    decoded here first."""
+    decoded here first, and resized if over the model's ``limit``; otherwise
+    its bytes are kept as they are."""
     try:
         with Image.open(io.BytesIO(data)) as image:
             media_type = _IMAGE_FORMATS.get(image.format or "")
@@ -265,12 +274,6 @@ def _image(data: bytes) -> RawContent | None:
                 raise RawReadError(
                     "raw_unsupported",
                     "Only jpeg, png, gif and webp images can be seen raw.",
-                )
-            if len(data) > RAW_IMAGE_BYTES:
-                raise RawReadError(
-                    "too_large",
-                    f"The image is {len(data):,} bytes; a raw image is limited to "
-                    f"{RAW_IMAGE_BYTES:,}.",
                 )
             if width * height > RAW_IMAGE_PIXELS:
                 raise RawReadError(
@@ -286,6 +289,17 @@ def _image(data: bytes) -> RawContent | None:
                 )
             with _DECODING:
                 image.load()
+                if fitted_size(width, height, limit) != (width, height):
+                    data, media_type, (width, height) = shrunk(
+                        image, limit, RAW_IMAGE_BYTES
+                    )
+            # Measured as it would be sent, after any resize.
+            if len(data) > RAW_IMAGE_BYTES:
+                raise RawReadError(
+                    "too_large",
+                    f"The image is {len(data):,} bytes; a raw image is limited to "
+                    f"{RAW_IMAGE_BYTES:,}.",
+                )
     except RawReadError:
         raise
     except Image.DecompressionBombError as error:
@@ -318,9 +332,15 @@ def looks_like_image(url: str) -> bool:
     return _extension(url) in _IMAGE_EXTENSIONS
 
 
-async def read_raw(url: str, gate: safe_fetch.Gate | None = None) -> RawContent:
+async def read_raw(
+    url: str,
+    gate: safe_fetch.Gate | None = None,
+    limit: PictureLimit | None = None,
+) -> RawContent:
     """The thing at ``url`` itself, or a RawReadError or FetchRefused saying
-    why not. ``gate`` sees every redirect hop, and the page reader's own end."""
+    why not. ``gate`` sees every redirect hop, and the page reader's own end.
+    A picture is returned within ``limit`` (the high-resolution one if not
+    given)."""
     if web_fetch.is_youtube_url(url) or _extension(url) in _AUDIO_VIDEO_EXTENSIONS:
         raise _no_audio_video()
     async with safe_fetch.heavy_slot():
@@ -345,7 +365,9 @@ async def read_raw(url: str, gate: safe_fetch.Gate | None = None) -> RawContent:
             raise _no_audio_video()
         if data.startswith(b"%PDF-") or content_type == "application/pdf":
             return await _pdf(data)
-        image = await asyncio.to_thread(_image, data)
+        image = await asyncio.to_thread(
+            _image, data, limit or picture_limit(None)
+        )
         if image is not None:
             return image
         if content_type.startswith("image/") and content_type != "image/svg+xml":

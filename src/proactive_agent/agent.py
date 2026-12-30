@@ -32,7 +32,6 @@ from pydantic_ai.messages import (
     TextPart,
     ThinkingPart,
     ToolCallPart,
-    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models import Model
@@ -46,10 +45,15 @@ from proactive_agent.environment import (
 )
 from proactive_agent.errors import exception_trace
 from proactive_agent.message_privacy import LedgeredText
+from proactive_agent.pictures import (
+    HISTORY_BYTES,
+    HISTORY_PICTURES,
+    picture_tokens,
+    pictures,
+)
 from proactive_agent.transcript import ISO_STAMP
 from proactive_agent.types import ProposedReaction, ProposedResponse
 from proactive_agent.usage_meter import UsageMeter, current_meter, metered, request_dict
-from proactive_agent.web_fetch import strip_link_signatures
 
 SUMMARIZE_THRESHOLD = 3000
 
@@ -713,9 +717,16 @@ def build_kimi_agent(
 
 
 def estimated_history_tokens(history: list[ModelMessage]) -> int:
+    """About four characters a token, and a picture by its size in pixels, not
+    by the length of its base64."""
     if not history:
         return 0
-    return len(ModelMessagesTypeAdapter.dump_json(history)) // 4
+    characters = len(ModelMessagesTypeAdapter.dump_json(history))
+    tokens = 0
+    for picture in pictures(history):
+        characters -= (len(picture.data) + 2) // 3 * 4
+        tokens += picture_tokens(picture.data)
+    return characters // 4 + tokens
 
 
 COMPACTION_PROMPT = (_PROMPTS / "compaction_prompt.md").read_text(encoding="utf-8")
@@ -914,82 +925,6 @@ def with_brief_ledger(
     return messages
 
 
-# A tool return's metadata key: the text its content becomes after the wake.
-RAW_READ_KEY = "raw_read"
-
-
-def without_raw_reads(messages: list[ModelMessage]) -> list[ModelMessage]:
-    """Expire what ``web_read`` returned raw: history keeps a short line with
-    the link. A picture stored as base64 would swamp the history's size
-    estimate, and a member's file is not kept. Claude thinking signed over
-    the raw content goes with it."""
-    revised = list(messages)
-    first_edit = None
-    for position, message in enumerate(messages):
-        if not isinstance(message, ModelRequest):
-            continue
-        parts = []
-        for part in message.parts:
-            if (
-                isinstance(part, ToolReturnPart)
-                and isinstance(part.metadata, dict)
-                and RAW_READ_KEY in part.metadata
-            ):
-                metadata = dict(part.metadata)
-                part = replace(
-                    part, content=metadata.pop(RAW_READ_KEY), metadata=metadata or None
-                )
-                first_edit = position if first_edit is None else first_edit
-            parts.append(part)
-        revised[position] = replace(message, parts=parts)
-    if first_edit is None:
-        return messages
-    return strip_claude_thinking(revised, start=first_edit)
-
-
-def _unsigned_value(value):
-    """``value`` with attachment signatures stripped from its strings; the
-    value itself when it held none."""
-    if isinstance(value, str):
-        stripped = strip_link_signatures(value)
-        return value if stripped == value else stripped
-    if isinstance(value, dict):
-        items = {key: _unsigned_value(item) for key, item in value.items()}
-        changed = any(items[key] is not value[key] for key in value)
-        return items if changed else value
-    if isinstance(value, (list, tuple)):
-        items = [_unsigned_value(item) for item in value]
-        changed = any(new is not old for new, old in zip(items, value, strict=True))
-        return type(value)(items) if changed else value
-    return value
-
-
-def without_link_signatures(messages: list[ModelMessage]) -> list[ModelMessage]:
-    """Attachment links as history keeps them: without the signature that
-    opens the file. ``web_read`` refreshes a link through its message. Claude
-    thinking signed over the old text goes with it."""
-    revised = list(messages)
-    first_edit = None
-    for position, message in enumerate(messages):
-        parts = []
-        changed = False
-        for part in message.parts:
-            field_name = "args" if isinstance(part, ToolCallPart) else "content"
-            value = getattr(part, field_name, None)
-            if not isinstance(part, ThinkingPart) and value is not None:
-                unsigned_value = _unsigned_value(value)
-                if unsigned_value is not value:
-                    part = replace(part, **{field_name: unsigned_value})
-                    changed = True
-            parts.append(part)
-        if changed:
-            revised[position] = replace(message, parts=parts)
-            first_edit = position if first_edit is None else first_edit
-    if first_edit is None:
-        return messages
-    return strip_claude_thinking(revised, start=first_edit)
-
-
 def without_stored_instructions(messages: list[ModelMessage]) -> list[ModelMessage]:
     """The messages with ``instructions`` cleared on every request.
 
@@ -1114,21 +1049,45 @@ def is_summary_only(history: list[ModelMessage]) -> bool:
     return len(history) == 2 and leading_note_pair(history) is not None
 
 
+def outgrown(history: list[ModelMessage]) -> bool:
+    """Whether ``history`` is too large to keep whatever its tokens: its saved
+    bytes or its pictures."""
+    return bool(history) and (
+        len(pictures(history)) > HISTORY_PICTURES
+        or len(ModelMessagesTypeAdapter.dump_json(history)) > HISTORY_BYTES
+    )
+
+
 async def compact_agent_history(
     history: list[ModelMessage],
     *,
     token_limit: int,
     summarize: Callable[[list[ModelMessage]], Awaitable[str]],
     keep_messages: int = COMPACTION_KEEP_MESSAGES,
+    forced: bool = False,
 ) -> list[ModelMessage]:
-    """Fold old wakes into a summary once the history outgrows the limit.
+    """Fold old wakes into a summary once the history outgrows the limit, in
+    estimated tokens or in size (``outgrown``), or when ``forced``.
 
-    Both halves are cut on a turn boundary, so neither the folded half nor
-    the kept tail ever splits a tool call from its return.
+    A kept tail that is itself outgrown is cut at a later turn, the last
+    resort being the note alone. Both halves are cut on a turn boundary, so
+    neither the folded half nor the kept tail ever splits a tool call from
+    its return.
     """
-    if estimated_history_tokens(history) <= token_limit:
+    crowded = bool(history) and (forced or outgrown(history))
+    if not crowded and estimated_history_tokens(history) <= token_limit:
         return history
     cut = fold_boundary(history, keep_messages)
+    if crowded:
+        cut = next(
+            (
+                index
+                for index in range(cut or 1, len(history))
+                if starts_wake_turn(history[index])
+                and not outgrown(history[index:])
+            ),
+            len(history),
+        )
     if not cut:
         return history
     old, tail = history[:cut], history[cut:]
@@ -1482,6 +1441,8 @@ class KimiAgentRunner:
     # The tools the last wake's turn called, by name (#528). Empty until a
     # turn completes; a wake that raises leaves it empty.
     last_tool_calls: dict[str, int] = field(default_factory=dict)
+    # Set when a save was refused as too large: the next wake folds first.
+    must_compact: bool = False
 
     async def wake(
         self,
@@ -1519,8 +1480,12 @@ class KimiAgentRunner:
             return summary
 
         compacted = await compact_agent_history(
-            self.history, token_limit=self.token_limit, summarize=summarize
+            self.history,
+            token_limit=self.token_limit,
+            summarize=summarize,
+            forced=self.must_compact,
         )
+        self.must_compact = False
         if compacted is not self.history:
             self.history = compacted
             if self.on_compacted is not None:
@@ -1552,14 +1517,11 @@ class KimiAgentRunner:
             for spent in meter.usage_by_model().values():
                 add_usage(usage, spent)
             raise
-        new_messages = result.new_messages()
+        # What was sent is what history keeps: rewriting it would cost the
+        # prompt cache from that point. Only compaction and privacy do.
+        new_messages = without_stored_instructions(result.new_messages())
         if ledgered_brief is not None:
-            # First: it finds the brief by its exact text, which the edits
-            # below rewrite.
             new_messages = with_brief_ledger(new_messages, ledgered_brief)
-        new_messages = without_link_signatures(
-            without_raw_reads(without_stored_instructions(new_messages))
-        )
         self.history = [*self.history, *new_messages]
         add_usage(usage, usage_dict(result.usage, result.new_messages()))
         self.last_tool_calls = tool_call_counts(

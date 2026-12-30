@@ -599,6 +599,13 @@ class DebouncedHistoryWriter:
         self._dirty: dict[str, HistorySnapshot] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._closed = False
+        self._refused_as_too_large: set[str] = set()
+
+    def take_refused_as_too_large(self, guild_id: str) -> bool:
+        """Whether a save was refused as too large since this was last asked."""
+        refused = guild_id in self._refused_as_too_large
+        self._refused_as_too_large.discard(guild_id)
+        return refused
 
     async def save(
         self,
@@ -751,6 +758,21 @@ class DebouncedHistoryWriter:
                         snapshot.revision,
                     )
                     await self._postgres_wins(guild_id)
+                    latest = self._dirty.get(guild_id)
+                    if latest is not None and latest.revision == snapshot.revision:
+                        self._dirty.pop(guild_id, None)
+                    continue
+                if getattr(error, "status_code", None) == 413:
+                    # The same body can never be accepted. v1 keeps it, the
+                    # next wake folds, and that save is tried as usual.
+                    logger.error(
+                        "proactive history too large to save guild=%s "
+                        "revision=%d bytes=%d",
+                        guild_id,
+                        snapshot.revision,
+                        len(canonical_history(snapshot.history)),
+                    )
+                    self._refused_as_too_large.add(guild_id)
                     latest = self._dirty.get(guild_id)
                     if latest is not None and latest.revision == snapshot.revision:
                         self._dirty.pop(guild_id, None)
