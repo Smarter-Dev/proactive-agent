@@ -24,7 +24,7 @@ from pydantic_ai.messages import (
 from proactive_agent.agent import (
     OPERATING_POLICY_BRIEF,
     RECIPE_CHANNEL_HINT,
-    strip_claude_thinking,
+    revised_history,
 )
 from proactive_agent.brief import Channels, memory_changes, recipe_changes, told
 from proactive_agent.channel_labels import (
@@ -1021,19 +1021,9 @@ class GuildRuntime:
     def _adopt_revised_history(self, dumped: list[dict], revised: list[dict]) -> None:
         """Give the runner the revised history, when it differs from the
         dumped one it was made from."""
-        if revised == dumped:
-            return
-        # A revised text edits a past turn, and Claude thinking signed after
-        # it no longer matches its prefix; drop those blocks with it.
-        first_edit = next(
-            index
-            for index, (before, after) in enumerate(zip(dumped, revised, strict=True))
-            if before != after
-        )
-        self.engine.agent_runner.history = strip_claude_thinking(
-            list(ModelMessagesTypeAdapter.validate_python(revised)),
-            start=first_edit,
-        )
+        messages, changed = revised_history(dumped, revised)
+        if changed:
+            self.engine.agent_runner.history = messages
 
     def forget_history(self) -> None:
         """Drop the in-RAM history and memory so the next wake reloads both."""

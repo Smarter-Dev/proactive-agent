@@ -120,6 +120,7 @@ class World:
             summarize=self.summarize,
             api=self.api,
             model_id="agent-model",
+            discord=None,
             clock=self.clock,
         )
 

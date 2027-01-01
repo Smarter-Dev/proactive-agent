@@ -72,7 +72,6 @@ from proactive_agent.agent import (
     memory_note_pair,
     purge_agent_history,
 )
-from proactive_agent.channel_labels import channel_names_withheld
 from proactive_agent.errors import exception_trace
 from proactive_agent.fold_cost import (
     ESTIMATE_RATIO_FLOOR,
@@ -82,8 +81,8 @@ from proactive_agent.fold_cost import (
 from proactive_agent.history import HistoryChecksumError, oldest_verbatim_at
 from proactive_agent.keys import lease_key, privacy_lock_key
 from proactive_agent.models import ANTHROPIC_CACHE_TTL_SECONDS
-from proactive_agent.optout_gate import scrub_history
 from proactive_agent.purge import PrivacyLock
+from proactive_agent.summary_history import summary_history
 from proactive_agent.usage_meter import wake_meter
 
 logger = logging.getLogger(__name__)
@@ -172,6 +171,7 @@ class IdleHistoryCompactor:
         ],
         api,
         model_id: str,
+        discord,
         clock: Callable[[], float] = time.time,
         tick_seconds: float = SWEEP_TICK.total_seconds(),
         blocked_users=None,
@@ -182,6 +182,7 @@ class IdleHistoryCompactor:
         self._writer = writer
         self._summarize = summarize
         self._api = api
+        self._discord = discord
         self._model_id = model_id
         self._clock = clock
         self._tick_seconds = tick_seconds
@@ -285,15 +286,12 @@ class IdleHistoryCompactor:
             # The age is read from what is stored, not trusted from the index.
             oldest = oldest_verbatim_at(snapshot.history)
             # The summariser never reads someone who opted out (#100).
-            history: list[ModelMessage] = list(
-                ModelMessagesTypeAdapter.validate_json(
-                    json.dumps(
-                        channel_names_withheld(
-                            scrub_history(snapshot.history, self._blocked_users),
-                            self._blocked_users,
-                        )
-                    )
-                )
+            history, changed = await summary_history(
+                snapshot.history,
+                discord=self._discord,
+                redis=self._redis,
+                blocked_users=self._blocked_users,
+                guild_id=guild_id,
             )
         except (HistoryChecksumError, ValidationError):
             return await self._replace_unreadable(guild_id)
@@ -312,9 +310,14 @@ class IdleHistoryCompactor:
         if note_pair is not None:
             compacted, outcome = note_pair, "tail dropped"
         else:
-            # Warm only from a wake's own save (the dream's does not count).
+            # Warm only from a wake's own save (the dream's does not count),
+            # and only while the history is still as that wake sent it.
             warm_at = await self._repository.warm_state(guild_id)
-            warm = warm_at is not None and now - warm_at < WARM_FOR.total_seconds()
+            warm = (
+                not changed
+                and warm_at is not None
+                and now - warm_at < WARM_FOR.total_seconds()
+            )
             estimate = estimated_history_tokens(history)
             pays = fold_pays_estimated(estimate, warm=warm)
             gate = (

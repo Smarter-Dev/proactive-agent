@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import logging
 import re
 import unicodedata
@@ -870,6 +871,26 @@ def strip_claude_thinking(
     return _without_parts(
         messages, lambda index, _, part: index >= start and _is_claude_thinking(part)
     )
+
+
+def revised_history(
+    dumped: list[dict], revised: list[dict]
+) -> tuple[list[ModelMessage], bool]:
+    """The messages of ``revised``, a privacy rewrite of the serialized history
+    ``dumped``, and whether it differs from it.
+
+    A revised text edits a past turn, and Claude thinking signed after it no
+    longer matches its prefix, so those blocks go with it.
+    """
+    messages = list(ModelMessagesTypeAdapter.validate_json(json.dumps(revised)))
+    if revised == dumped:
+        return messages, False
+    first_edit = next(
+        index
+        for index, (before, after) in enumerate(zip(dumped, revised, strict=True))
+        if before != after
+    )
+    return strip_claude_thinking(messages, start=first_edit), True
 
 
 def without_thinking(messages: list[ModelMessage]) -> list[ModelMessage]:

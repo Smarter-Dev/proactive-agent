@@ -24,8 +24,8 @@ UNCHECKED_CHANNEL_NAME otherwise.
 
 Queued notifications show a name only while any member has no rule or it is
 the channel's current name and may be shown (ChannelNameCheck). Idle and
-dream summaries, which cannot ask Discord, show none while any member has a
-rule.
+dream summaries decide saved names as a wake does (summary_history), so the
+history they send is the one the last wake left in the model's cache.
 
 A name never holds a newline, so a replacement keeps every line and a
 ledger still describes its text.
@@ -248,14 +248,6 @@ def _line_with_name_replaced(line: str, shown: ShownChannels) -> str:
     if replacement is None:
         return line
     return line[: label.start] + replacement + line[label.end :]
-
-
-def channel_names_withheld(history: list[dict], blocked_users) -> list[dict]:
-    """The history with every channel name replaced while any member has a
-    rule: for a reader that cannot ask Discord (the idle fold, the dream)."""
-    if blocked_users is None or not blocked_users.has_restrictions:
-        return history
-    return with_unshown_names_replaced(history, ShownChannels())
 
 
 class ChannelNameCheck:

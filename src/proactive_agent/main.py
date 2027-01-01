@@ -197,6 +197,7 @@ async def run() -> None:
         summarize=idle_fold_summarize,
         api=api,
         model_id=settings.proactive_agent_model,
+        discord=discord,
         blocked_users=blocked_users,
     )
 
@@ -220,6 +221,7 @@ async def run() -> None:
         summarize=idle_summarize,
         api=api,
         model_id=settings.proactive_agent_model,
+        discord=discord,
         system_prompt_for=dream_system_prompt,
         blocked_users=blocked_users,
         enabled=settings.proactive_dream_enabled,

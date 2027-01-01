@@ -43,12 +43,11 @@ from proactive_agent.agent import (
     without_system_prompts,
     without_thinking,
 )
-from proactive_agent.channel_labels import channel_names_withheld
 from proactive_agent.errors import exception_trace
 from proactive_agent.history import HistoryChecksumError, StaleHistoryError
 from proactive_agent.idle import renew_fence, try_fence
 from proactive_agent.keys import dream_attempts_key, dream_cooldown_key
-from proactive_agent.optout_gate import scrub_history
+from proactive_agent.summary_history import summary_history
 from proactive_agent.usage_meter import wake_meter
 
 logger = logging.getLogger(__name__)
@@ -136,6 +135,7 @@ class DreamService:
         summarize,
         api,
         model_id: str,
+        discord,
         system_prompt_for: Callable[[str], Awaitable[str]],
         blocked_users=None,
         clock: Callable[[], float] = time.time,
@@ -150,6 +150,7 @@ class DreamService:
         self._summarize = summarize
         self._api = api
         self._model_id = model_id
+        self._discord = discord
         self._system_prompt_for = system_prompt_for
         self._blocked_users = blocked_users
         self._clock = clock
@@ -242,20 +243,15 @@ class DreamService:
             else await self._repository.stored_revision(guild_id)
         )
         try:
-            history: list[ModelMessage] = (
-                list(
-                    ModelMessagesTypeAdapter.validate_json(
-                        json.dumps(
-                            channel_names_withheld(
-                                scrub_history(snapshot.history, self._blocked_users),
-                                self._blocked_users,
-                            )
-                        )
-                    )
+            history: list[ModelMessage] = []
+            if snapshot is not None:
+                history, _changed = await summary_history(
+                    snapshot.history,
+                    discord=self._discord,
+                    redis=self._redis,
+                    blocked_users=self._blocked_users,
+                    guild_id=guild_id,
                 )
-                if snapshot is not None
-                else []
-            )
         except (HistoryChecksumError, ValidationError):
             return "unreadable history"
 
