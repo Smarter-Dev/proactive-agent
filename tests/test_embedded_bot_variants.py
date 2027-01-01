@@ -43,7 +43,7 @@ from embedded_sample import (
 )
 from notifications_only_sample import kais_addressed_lines
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
-from worker_harness import TEXT_CHANNEL, Guild
+from worker_harness import TEXT_CHANNEL, Guild, WorkerDiscord
 
 from proactive_agent.history import (
     DebouncedHistoryWriter,
@@ -338,6 +338,9 @@ async def idle_summary_input(guild: Guild, sweep_at: float, expected: str) -> st
         summarized.append(list(messages))
         return "kai and nia talked in a channel", {}
 
+    discord = WorkerDiscord(
+        guild.records, channel=guild.channel, listed_channels=guild.listed_channels
+    ).client(guild.blocked)
     compactor = IdleHistoryCompactor(
         guild.redis,
         RedisWakeQueue(guild.redis, consumer_name="test"),
@@ -346,11 +349,13 @@ async def idle_summary_input(guild: Guild, sweep_at: float, expected: str) -> st
         summarize=summarize,
         api=guild.api,
         model_id="agent-model",
+        discord=discord,
         clock=lambda: sweep_at,
         blocked_users=guild.blocked,
     )
     outcome = await compactor.sweep_once()
     await writer.close(timeout=1)
+    await discord.close()
     assert outcome == {GUILD: expected}
     assert len(summarized) == 1
     return ModelMessagesTypeAdapter.dump_json(summarized[0]).decode()

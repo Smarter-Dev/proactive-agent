@@ -27,7 +27,6 @@ from proactive_agent.channel_labels import (
     UNCHECKED_CHANNEL_NAME,
     ChannelLabel,
     channel_label,
-    channel_names_withheld,
     withhold_unshown_channel_names,
 )
 from proactive_agent.cleared_names import ClearedNames
@@ -463,25 +462,6 @@ async def test_the_saved_history_is_not_mutated_and_keeps_its_line_count():
     assert history == saved
     assert content(after).count("\n") == content(history).count("\n")
     assert TITLE not in content(after)
-
-
-# -- readers that cannot ask Discord -----------------------------------------
-
-
-async def test_a_reader_without_discord_gets_no_names_under_any_rule():
-    blocked, _ = await privacy_list(directed_only_user_ids=[KAI])
-    history = brief(f"[#general, channel_id={CHANNEL}] [12:00 UTC, mention] ")
-
-    after = channel_names_withheld(history, blocked)
-
-    assert content(after) == f"[#{CHANNEL}, channel_id={CHANNEL}] [12:00 UTC, mention] "
-
-
-async def test_a_reader_without_discord_keeps_names_without_rules():
-    blocked, _ = await privacy_list()
-    history = brief(NAMING_LINES["channel"][0])
-
-    assert channel_names_withheld(history, blocked) is history
 
 
 # -- a queued notification ---------------------------------------------------

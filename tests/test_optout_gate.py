@@ -527,6 +527,7 @@ async def test_idle_fold_never_shows_the_summariser_a_blocked_author(redis_clien
             summarize=summarize,
             api=api,
             model_id="agent-model",
+            discord=None,
             clock=lambda: time.time() + IDLE_WINDOW.total_seconds() + 1,
             blocked_users=blocked,
         )
@@ -561,6 +562,7 @@ async def test_idle_sweep_waits_for_the_blocked_list(redis_client):
         summarize=no_skim,
         api=api,
         model_id="agent-model",
+        discord=None,
         clock=lambda: time.time() + IDLE_WINDOW.total_seconds() + 1,
         blocked_users=blocked,
     )

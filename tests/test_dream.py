@@ -9,14 +9,19 @@ import fakeredis.aioredis
 import pytest
 from purge_fakes import GUILD, FakeAPI, dump, raw_history_with_target
 from pydantic_ai.messages import (
+    ModelRequest,
     ModelResponse,
     TextPart,
     ThinkingPart,
     ToolCallPart,
+    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from selective_fixture import ListAPI, switch_list
 
 from proactive_agent import dream as dream_module
+from proactive_agent.blocked_users import BlockedUsers
+from proactive_agent.cleared_names import ClearedNames
 from proactive_agent.dream import (
     DreamAnswer,
     DreamService,
@@ -103,6 +108,7 @@ async def build(redis_client, verdicts, brain, **kwargs):
     async def system_prompt_for(guild_id):
         return "GUILD SYSTEM PROMPT"
 
+    kwargs.setdefault("discord", None)
     kwargs.setdefault("clock", lambda: 2e9)  # long after INPUTS' cutoff
     service = DreamService(
         redis_client,
@@ -483,3 +489,24 @@ async def test_thinking_is_not_kept_in_the_history(redis_client):
     stored = json.loads(await redis_client.get(history_key(GUILD)))["history"]
     assert "secret reasoning" not in json.dumps(stored)
     await writer.close(timeout=1)
+
+
+async def test_the_dream_under_a_rule_keeps_the_names_the_wake_decided(redis_client):
+    """Rewriting them would cost the next wake its cached history (#660)."""
+    blocked = BlockedUsers(ListAPI(), redis_client)
+    await switch_list(blocked, blocked._api, user_ids=["333333333333333333"])
+    service, api, writer = await build(
+        redis_client, [{"accepted": True}], Brain(), blocked_users=blocked
+    )
+    channel = {"id": "700000000000000001", "name": "alpha", "type": 0}
+    await ClearedNames(redis_client, GUILD).record([channel | {"guild_id": GUILD}])
+    header = (
+        "[#alpha, channel_id=700000000000000001] [10:00 UTC, mode_change] Mode changed."
+    )
+    history = [ModelRequest(parts=[UserPromptPart(header)])]
+    await writer.save(guild_id=GUILD, history=dump(history), previous_revision=0)
+
+    assert await service.sweep_once() == {GUILD: "dreamed"}
+
+    stored = (await redis_client.get(history_key(GUILD))).decode()
+    assert header in stored

@@ -516,6 +516,7 @@ async def test_an_idle_fold_whose_summary_fails_reports_its_billed_summary():
         summarize=summarize,
         api=api,
         model_id=AGENT,
+        discord=None,
     )
 
     folded, usage = await compactor._fold("1", raw_history_with_target(), warm=True)
